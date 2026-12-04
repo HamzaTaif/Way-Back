@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#151913">
+  <meta name="theme-color" content="#111518">
   <meta name="description" content="Run a recovery drill. Restore an approved webpage after an unexpected edit and check that the resident's permit survives.">
   <title>Way Back | Website recovery drill</title>
   <link rel="stylesheet" href="/landing.css">
@@ -29,10 +29,13 @@
   <main id="main" tabindex="-1">
     <section class="shell hero" aria-labelledby="hero-title">
       <div class="hero-copy">
+        <p class="hero-kicker">GDG Buildathon</p>
         <h1 id="hero-title">Restore the page.<br>Keep the permits.</h1>
         <p>A former editor changed a public permit site. Take it back, then verify that residents can still find their applications.</p>
-        <button id="run-drill" class="button button-amber" type="button" aria-controls="drill" aria-expanded="false">Run recovery drill</button>
-        <p class="hero-note">Your drill uses a separate sample portal.</p>
+        <div class="hero-actions">
+          <button id="run-drill" class="button button-primary" type="button" aria-controls="drill" aria-expanded="false">Run recovery drill</button>
+        </div>
+        <p class="hero-note">The drill uses a separate sample portal. No real data is affected.</p>
         <p id="hero-feedback" class="hero-feedback" role="status"></p>
         <noscript><p class="hero-note">Enable JavaScript in your browser to run the drill.</p></noscript>
       </div>
@@ -41,18 +44,20 @@
       </div>
     </section>
 
-    <section class="shell checkpoint-line" aria-label="What the drill checks">
-      <div class="checkpoint">
-        <span class="checkpoint-icon checkpoint-page" aria-hidden="true"></span>
-        <div><h2>Page</h2><p>Restore the approved revision.</p></div>
-      </div>
-      <div class="checkpoint">
-        <span class="checkpoint-icon checkpoint-access" aria-hidden="true"></span>
-        <div><h2>Access</h2><p>Check who can still publish.</p></div>
-      </div>
-      <div class="checkpoint">
-        <span class="checkpoint-icon checkpoint-record" aria-hidden="true"></span>
-        <div><h2>Permit</h2><p>Look up the original record.</p></div>
+    <section class="checkpoint-band" aria-label="What the drill checks">
+      <div class="shell checkpoint-line">
+        <div class="checkpoint">
+          <span class="checkpoint-num">1</span>
+          <div><h2>Page</h2><p>Restore the approved revision</p></div>
+        </div>
+        <div class="checkpoint">
+          <span class="checkpoint-num">2</span>
+          <div><h2>Access</h2><p>Confirm who can still publish</p></div>
+        </div>
+        <div class="checkpoint">
+          <span class="checkpoint-num">3</span>
+          <div><h2>Permit</h2><p>Look up the original record</p></div>
+        </div>
       </div>
     </section>
 
@@ -64,16 +69,16 @@
             <p id="drill-scenario"></p>
           </div>
           <div class="scenario-controls">
-            <button id="drill-missing" class="button button-quiet" type="button">Try missing evidence</button>
-            <button id="drill-restart" class="button button-quiet" type="button">Start again</button>
+            <button id="drill-missing" class="button button-ghost" type="button">Try missing evidence</button>
+            <button id="drill-restart" class="button button-ghost" type="button">Start again</button>
           </div>
         </header>
 
         <ol id="drill-steps" class="drill-steps" aria-label="Recovery progress">
-          <li data-step="changed"><span class="step-number">1</span><span>Change detected</span></li>
-          <li data-step="contained"><span class="step-number">2</span><span>Contain and restore</span></li>
-          <li data-step="reopened"><span class="step-number">3</span><span>Reopen portal</span></li>
-          <li data-step="verified"><span class="step-number">4</span><span>Verify recovery</span></li>
+          <li data-step="changed"><span class="step-marker">1</span><span>Change detected</span></li>
+          <li data-step="contained"><span class="step-marker">2</span><span>Contain and restore</span></li>
+          <li data-step="reopened"><span class="step-marker">3</span><span>Reopen portal</span></li>
+          <li data-step="verified"><span class="step-marker">4</span><span>Verify recovery</span></li>
         </ol>
 
         <div class="drill-grid">
@@ -82,9 +87,9 @@
             <h3 id="drill-action-title" tabindex="-1"></h3>
             <p id="drill-description" class="drill-description"></p>
             <div class="drill-actions">
-              <button id="drill-contain" class="button button-ink" type="button" hidden>Contain and restore</button>
-              <button id="drill-reopen" class="button button-ink" type="button" hidden>Reopen portal</button>
-              <button id="drill-verify" class="button button-ink" type="button" hidden>Verify recovery</button>
+              <button id="drill-contain" class="button button-action" type="button" hidden>Contain and restore</button>
+              <button id="drill-reopen" class="button button-action" type="button" hidden>Reopen portal</button>
+              <button id="drill-verify" class="button button-action" type="button" hidden>Verify recovery</button>
             </div>
             <p id="drill-feedback" class="drill-feedback" role="status"></p>
           </div>
@@ -128,7 +133,7 @@
 
   <footer class="site-footer">
     <div class="shell footer-row">
-      <span>Way Back</span>
+      <span class="footer-brand">Way Back</span>
       <span>Fictional permit records for the GDG Buildathon</span>
     </div>
   </footer>

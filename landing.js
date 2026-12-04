@@ -108,6 +108,7 @@
     if (!phase) return;
 
     section.hidden = false;
+    section.dataset.phase = drill.phase;
     heroButton.textContent = 'Open recovery drill';
     heroButton.setAttribute('aria-expanded', 'true');
     rig?.update(drill.phase);
