@@ -1,0 +1,315 @@
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { analyzeIncident } from './analysis.mjs';
+
+const hosted = Boolean(process.env.K_SERVICE || process.env.NODE_ENV === 'production');
+const port = Number(process.env.PORT ?? 4173);
+const sessionLifetime = 8 * 60 * 60 * 1000;
+const cookieName = 'wayback_session';
+const accounts = new Map([
+  ['owner', { id: 'owner', label: 'Recovery owner', role: 'owner', password: process.env.DEMO_OWNER_PASSWORD ?? (hosted ? '' : 'owner-local-demo') }],
+  ['old-editor', { id: 'old-editor', label: 'Former contractor', role: 'editor', formerContractor: true, password: process.env.DEMO_OLD_EDITOR_PASSWORD ?? (hosted ? '' : 'former-local-demo') }],
+  ['current-editor', { id: 'current-editor', label: 'Current editor', role: 'editor', formerContractor: false, password: process.env.DEMO_CURRENT_EDITOR_PASSWORD ?? (hosted ? '' : 'current-local-demo') }],
+]);
+
+if (hosted) {
+  const passwords = [...accounts.values()].map(({ password }) => password);
+  if (new Set(passwords).size !== accounts.size || passwords.some((password) => password.length < 16 || password.endsWith('-local-demo'))) {
+    throw new Error('Set three distinct, non-demo passwords of at least 16 characters for the hosted service.');
+  }
+}
+
+const approved = Object.freeze({ id: 'rev-42', headline: 'Apply for a resident permit' });
+const staticFiles = new Map([
+  ['/', ['index.html', 'text/html; charset=utf-8']],
+  ['/editor', ['index.html', 'text/html; charset=utf-8']],
+  ['/recovery', ['index.html', 'text/html; charset=utf-8']],
+  ['/styles.css', ['styles.css', 'text/css; charset=utf-8']],
+  ['/app.js', ['app.js', 'text/javascript; charset=utf-8']],
+]);
+const publicHeaders = {
+  'Cache-Control': 'no-store',
+  'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+  'X-Content-Type-Options': 'nosniff',
+};
+const sessions = new Map();
+
+function freshDemo() {
+  return {
+    mode: 'live',
+    revision: approved,
+    nextRevision: 43,
+    events: new Map(),
+    publishingGrants: new Set(['old-editor', 'current-editor']),
+    applications: new Map(),
+    latestApplication: null,
+    incident: null,
+  };
+}
+
+let demo = freshDemo();
+let analysisWork = null;
+
+class RequestError extends Error {
+  constructor(status, code, message) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+function send(res, status, payload, headers = {}) {
+  res.writeHead(status, { ...publicHeaders, 'Content-Type': 'application/json; charset=utf-8', ...headers });
+  res.end(payload === undefined ? undefined : JSON.stringify(payload));
+}
+
+async function body(req) {
+  if (req.headers['content-type']?.split(';')[0].trim() !== 'application/json') {
+    throw new RequestError(415, 'json_required', 'Send a JSON request.');
+  }
+  const chunks = [];
+  let length = 0;
+  for await (const chunk of req) {
+    length += chunk.length;
+    if (length > 8192) throw new RequestError(413, 'request_too_large', 'This request exceeds the demo limit.');
+    chunks.push(chunk);
+  }
+  try {
+    const value = JSON.parse(Buffer.concat(chunks));
+    if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Expected an object');
+    return value;
+  } catch {
+    throw new RequestError(400, 'invalid_json', 'Send a valid JSON object.');
+  }
+}
+
+function field(value, max, label) {
+  if (typeof value !== 'string' || !value.trim() || value.length > max) {
+    throw new RequestError(400, 'invalid_field', `${label} must be between 1 and ${max} characters.`);
+  }
+  return value.trim();
+}
+
+function sessionToken(req) {
+  return req.headers.cookie?.split(';').map((cookie) => cookie.trim())
+    .find((cookie) => cookie.startsWith(`${cookieName}=`))?.slice(cookieName.length + 1);
+}
+
+function getAccount(req) {
+  const token = sessionToken(req);
+  const session = sessions.get(token);
+  if (!session) return null;
+  if (session.expiresAt <= Date.now()) {
+    sessions.delete(token);
+    return null;
+  }
+  return accounts.get(session.accountId);
+}
+
+function requireRole(req, role) {
+  const account = getAccount(req);
+  if (!account) throw new RequestError(401, 'sign_in_required', 'Sign in to continue.');
+  if (account.role !== role) throw new RequestError(403, 'role_required', `This action requires the ${role} role.`);
+  return account;
+}
+
+function userView(account) {
+  if (!account) return null;
+  return { id: account.id, label: account.label, role: account.role, canPublish: demo.publishingGrants.has(account.id) };
+}
+
+function cookie(value, seconds) {
+  return `${cookieName}=${value}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${seconds}${hosted ? '; Secure' : ''}`;
+}
+
+function passwordsMatch(a, b) {
+  const digest = (value) => createHash('sha256').update(value).digest();
+  return timingSafeEqual(digest(a), digest(b));
+}
+
+async function signIn(req, res) {
+  const input = await body(req);
+  const account = accounts.get(input.account);
+  if (!account || typeof input.password !== 'string' || !passwordsMatch(input.password, account.password)) {
+    throw new RequestError(401, 'invalid_credentials', 'Check the selected account and its demo password.');
+  }
+  for (const [token, session] of sessions) {
+    if (session.expiresAt <= Date.now()) sessions.delete(token);
+  }
+  sessions.delete(sessionToken(req));
+  const token = randomBytes(32).toString('hex');
+  sessions.set(token, { accountId: account.id, expiresAt: Date.now() + sessionLifetime });
+  send(res, 200, { user: userView(account) }, { 'Set-Cookie': cookie(token, sessionLifetime / 1000) });
+}
+
+function recordAttempt(accountId, status) {
+  if (demo.incident?.status === 'reopened') {
+    demo.incident.receipt.attempts[accountId] = { status, at: new Date().toISOString() };
+  }
+}
+
+async function publish(req, res) {
+  const account = requireRole(req, 'editor');
+  const headline = field((await body(req)).headline, 120, 'Headline');
+
+  // The grant check, revision change, and event write have no async gap.
+  if (!demo.publishingGrants.has(account.id)) {
+    recordAttempt(account.id, 403);
+    throw new RequestError(403, 'publishing_access_removed', 'Publishing access was removed for this account.');
+  }
+  if (demo.mode === 'maintenance') throw new RequestError(409, 'publishing_paused', 'Publishing is paused during recovery.');
+
+  const revisionId = `rev-${demo.nextRevision++}`;
+  const event = { id: `evt-${revisionId}`, accountId: account.id, revisionId, at: new Date().toISOString() };
+  demo.revision = { id: revisionId, headline };
+  demo.events.set(revisionId, event);
+  recordAttempt(account.id, 200);
+  send(res, 200, { revisionId, headline, eventId: event.id });
+}
+
+async function apply(req, res) {
+  field((await body(req)).name, 120, 'Demo name');
+  if (demo.mode === 'maintenance') throw new RequestError(503, 'site_in_maintenance', 'Applications reopen when service is restored.');
+  const confirmation = `P-${randomBytes(8).toString('hex').toUpperCase()}`;
+  const application = { confirmation, submittedAt: new Date().toISOString() };
+  demo.applications.set(confirmation, application);
+  demo.latestApplication = application;
+  send(res, 201, application);
+}
+
+function recover() {
+  if (demo.incident) return demo.incident;
+
+  const startedAt = new Date().toISOString();
+  demo.mode = 'maintenance';
+  const before = demo.revision;
+  const publishEvent = demo.events.get(before.id) ?? null;
+  const actor = accounts.get(publishEvent?.accountId);
+  const account = actor ? { id: actor.id, label: actor.label, formerContractor: actor.formerContractor } : null;
+  const existingApplication = demo.latestApplication;
+  const incident = {
+    id: `INC-${randomBytes(4).toString('hex').toUpperCase()}`,
+    startedAt,
+    maintenanceAt: new Date().toISOString(),
+    reopenedAt: null,
+    status: 'review',
+    before,
+    approved,
+    evidence: { publishEvent, account },
+    receipt: {
+      restored: false,
+      application: existingApplication ? { confirmation: existingApplication.confirmation, retained: false } : null,
+      attempts: { 'old-editor': null, 'current-editor': null },
+    },
+    analysis: null,
+  };
+  demo.incident = incident;
+
+  if (publishEvent?.revisionId === before.id && account?.formerContractor) {
+    demo.publishingGrants.delete(account.id);
+    demo.revision = approved;
+    incident.receipt.restored = demo.revision.id === approved.id && demo.revision.headline === approved.headline;
+    if (existingApplication) {
+      const found = demo.applications.get(existingApplication.confirmation);
+      incident.receipt.application.retained = found?.submittedAt === existingApplication.submittedAt;
+    }
+    if (incident.receipt.restored && incident.receipt.application?.retained !== false) incident.status = 'ready';
+  }
+  return incident;
+}
+
+function reopen() {
+  const incident = demo.incident;
+  if (incident?.status === 'reopened') return incident;
+  if (incident?.status !== 'ready') throw new RequestError(409, 'recovery_not_ready', 'Resolve the recovery checks before reopening.');
+  incident.status = 'reopened';
+  incident.reopenedAt = new Date().toISOString();
+  demo.mode = 'live';
+  return incident;
+}
+
+async function analyze() {
+  const incident = demo.incident;
+  if (!incident) throw new RequestError(409, 'no_incident', 'Start a recovery to collect incident evidence.');
+  if (incident.analysis?.status === 'complete') return incident;
+  if (analysisWork?.incident !== incident) {
+    const pending = analyzeIncident(incident).then((analysis) => { incident.analysis = analysis; });
+    analysisWork = { incident, pending };
+  }
+  const work = analysisWork;
+  try {
+    await work.pending;
+  } finally {
+    if (analysisWork === work) analysisWork = null;
+  }
+  if (demo.incident !== incident) throw new RequestError(409, 'incident_changed', 'The demo was reset. Refresh the recovery dashboard.');
+  return incident;
+}
+
+async function handle(req, res) {
+  const path = new URL(req.url, 'http://localhost').pathname;
+  const route = `${req.method} ${path}`;
+
+  if (req.method !== 'GET' && ['cross-site', 'same-site'].includes(req.headers['sec-fetch-site'])) {
+    throw new RequestError(403, 'cross_origin_request', 'Open the demo directly to make changes.');
+  }
+
+  switch (route) {
+    case 'GET /healthz': return send(res, 200, { ok: true });
+    case 'GET /api/site': return send(res, 200, { mode: demo.mode, headline: demo.mode === 'live' ? demo.revision.headline : null, revisionId: demo.mode === 'live' ? demo.revision.id : null });
+    case 'GET /api/session': return send(res, 200, { user: userView(getAccount(req)) });
+    case 'POST /api/session': return signIn(req, res);
+    case 'DELETE /api/session':
+      sessions.delete(sessionToken(req));
+      return send(res, 204, undefined, { 'Set-Cookie': cookie('', 0) });
+    case 'POST /api/applications': return apply(req, res);
+    case 'POST /api/publish': return publish(req, res);
+    case 'GET /api/incident':
+      requireRole(req, 'owner');
+      return send(res, 200, { incident: demo.incident });
+    case 'POST /api/recover':
+      requireRole(req, 'owner');
+      return send(res, 200, { incident: recover() });
+    case 'POST /api/reopen':
+      requireRole(req, 'owner');
+      return send(res, 200, { incident: reopen() });
+    case 'POST /api/incident/analyze':
+      requireRole(req, 'owner');
+      return send(res, 200, { incident: await analyze() });
+    case 'POST /api/reset':
+      requireRole(req, 'owner');
+      demo = freshDemo();
+      return send(res, 200, { incident: null });
+  }
+
+  if (req.method === 'GET' && /^\/api\/applications\/P-[0-9A-F]{16}$/i.test(path)) {
+    const application = demo.applications.get(path.split('/').at(-1).toUpperCase());
+    if (!application) throw new RequestError(404, 'application_not_found', 'No application matches that confirmation.');
+    return send(res, 200, application);
+  }
+
+  const file = req.method === 'GET' && staticFiles.get(path);
+  if (file) {
+    const [filename, type] = file;
+    const contents = await readFile(new URL(`./${filename}`, import.meta.url));
+    const maintenance = path === '/' && demo.mode === 'maintenance';
+    res.writeHead(maintenance ? 503 : 200, {
+      ...publicHeaders,
+      'Content-Type': type,
+      ...(maintenance ? { 'Retry-After': '30' } : {}),
+    });
+    return res.end(contents);
+  }
+
+  throw new RequestError(404, 'not_found', 'This page does not exist.');
+}
+
+createServer((req, res) => {
+  handle(req, res).catch((error) => {
+    if (res.headersSent) return res.end();
+    if (error instanceof RequestError) return send(res, error.status, { error: error.code, message: error.message });
+    console.error(error.message);
+    return send(res, 500, { error: 'server_error', message: 'This request could not be completed.' });
+  });
+}).listen(port, '0.0.0.0', () => console.log(`Way Back listening on port ${port}`));

@@ -1,0 +1,7 @@
+.git
+.gitignore
+.gcloudignore
+.env
+.env.*
+node_modules/
+*.log

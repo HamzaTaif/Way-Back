@@ -1,0 +1,474 @@
+const main = document.querySelector('#main');
+const page = window.location.pathname.replace(/\/$/, '') || '/';
+const dayAndTime = new Intl.DateTimeFormat(undefined, {
+  dateStyle: 'medium',
+  timeStyle: 'medium',
+});
+
+async function api(path, method = 'GET', input) {
+  const response = await fetch(path, {
+    method,
+    headers: input ? { 'Content-Type': 'application/json' } : undefined,
+    body: input ? JSON.stringify(input) : undefined,
+    cache: 'no-store',
+  });
+  if (response.status === 204) return null;
+
+  const data = await response.json();
+  if (!response.ok && !(path === '/api/site' && data.mode === 'maintenance')) {
+    const error = new Error(data.message || data.error || 'The request could not be completed.');
+    error.status = response.status;
+    throw error;
+  }
+  return data;
+}
+
+function setText(selector, value) {
+  main.querySelector(selector).textContent = value ?? '';
+}
+
+function notice(selector, message, type = 'info') {
+  const target = main.querySelector(selector);
+  target.dataset.type = type;
+  target.textContent = message;
+}
+
+function element(tag, text, className) {
+  const node = document.createElement(tag);
+  if (text !== undefined) node.textContent = text;
+  if (className) node.className = className;
+  return node;
+}
+
+function dateLabel(date) {
+  if (!date) return 'Pending';
+  const parsed = new Date(date);
+  return Number.isNaN(parsed.valueOf()) ? String(date) : dayAndTime.format(parsed);
+}
+
+function onForm(selector, callback, resultSelector) {
+  const form = main.querySelector(selector);
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    const button = form.querySelector('button');
+    button.disabled = true;
+    notice(resultSelector, '');
+    try {
+      await callback(new FormData(form));
+    } catch (error) {
+      const code = error.status ? `HTTP ${error.status}. ` : '';
+      notice(resultSelector, `${code}${error.message}`, 'error');
+    } finally {
+      button.disabled = false;
+    }
+  });
+}
+
+function publicPage(site) {
+  if (site.mode === 'maintenance') {
+    main.innerHTML = `
+      <section class="maintenance" aria-labelledby="maintenance-heading">
+        <span class="pill warn">Maintenance</span>
+        <h1 id="maintenance-heading">Temporarily unavailable while we restore service.</h1>
+        <p class="description">You can check this address again in a moment.</p>
+        <div><button class="button secondary" id="check-again">Check again</button></div>
+      </section>`;
+    main.querySelector('#check-again').addEventListener('click', () => window.location.reload());
+    return;
+  }
+
+  main.innerHTML = `
+    <div class="portal-grid">
+      <div class="portal-intro">
+        <h1 id="public-headline"></h1>
+        <p class="description">Use the online form to start your application. Keep your confirmation number for your records.</p>
+      </div>
+      <section class="panel portal-form stack" aria-labelledby="application-heading">
+        <h2 id="application-heading">Permit application</h2>
+        <p class="muted small">Use a fictional name for this demo.</p>
+        <form class="form" id="apply-form">
+          <label for="applicant-name">Applicant name</label>
+          <input id="applicant-name" name="name" maxlength="120" required autocomplete="off">
+          <button class="button" type="submit">Submit application</button>
+        </form>
+        <p class="notice" id="application-result" role="status"></p>
+        <details class="lookup" id="lookup-details">
+          <summary>Look up an application</summary>
+          <form class="form" id="lookup-form">
+            <label for="confirmation">Confirmation number</label>
+            <input id="confirmation" name="confirmation" maxlength="80" required autocomplete="off" spellcheck="false">
+            <button class="button secondary" type="submit">Find application</button>
+          </form>
+          <p class="notice" id="lookup-result" role="status"></p>
+        </details>
+      </section>
+    </div>`;
+
+  setText('#public-headline', site.headline);
+
+  onForm('#apply-form', async form => {
+    const entry = await api('/api/applications', 'POST', { name: form.get('name') });
+    notice('#application-result', `Application received. Your confirmation number is ${entry.confirmation}.`, 'success');
+    main.querySelector('#confirmation').value = entry.confirmation;
+  }, '#application-result');
+
+  onForm('#lookup-form', async form => {
+    const confirmation = form.get('confirmation').trim();
+    const entry = await api(`/api/applications/${encodeURIComponent(confirmation)}`);
+    notice('#lookup-result', `Application ${entry.confirmation} was received ${dateLabel(entry.submittedAt)}.`, 'success');
+  }, '#lookup-result');
+
+  const confirmation = new URLSearchParams(location.search).get('confirmation');
+  if (confirmation) {
+    main.querySelector('#lookup-details').open = true;
+    main.querySelector('#confirmation').value = confirmation;
+    main.querySelector('#lookup-form').requestSubmit();
+  }
+}
+
+function loginPage(role, user) {
+  const owner = role === 'owner';
+  main.innerHTML = `
+    <section class="panel login" aria-labelledby="login-heading">
+      <div class="heading">
+        <h1 id="login-heading"></h1>
+        <p class="description" id="login-description"></p>
+      </div>
+      <form class="form" id="login-form">
+        ${owner ? '<input type="hidden" name="account" value="owner">' : `
+          <label for="account">Editor account</label>
+          <select id="account" name="account">
+            <option value="old-editor">Former contractor</option>
+            <option value="current-editor">Current editor</option>
+          </select>`}
+        <label for="password">Demo password</label>
+        <input type="password" id="password" name="password" required autocomplete="current-password">
+        <button class="button" type="submit">Sign in</button>
+      </form>
+      <p class="notice" id="login-result" role="status"></p>
+    </section>`;
+
+  setText('#login-heading', owner ? 'Owner sign-in' : 'Editor sign-in');
+  setText('#login-description', user
+    ? `This browser is signed in as ${user.label}. Signing in here switches the account in this browser profile.`
+    : owner ? 'Sign in to open the recovery console.' : 'Use a demo editor account to publish a homepage headline.');
+
+  onForm('#login-form', async form => {
+    await api('/api/session', 'POST', {
+      account: form.get('account'),
+      password: form.get('password'),
+    });
+    window.location.reload();
+  }, '#login-result');
+}
+
+function attachSignOut(result) {
+  main.querySelector('#sign-out').addEventListener('click', async event => {
+    event.currentTarget.disabled = true;
+    try {
+      await api('/api/session', 'DELETE');
+      window.location.reload();
+    } catch (error) {
+      main.querySelector('#sign-out').disabled = false;
+      notice(result, error.message, 'error');
+    }
+  });
+}
+
+function editorPage(user, site) {
+  main.innerHTML = `
+    <div class="title-bar">
+      <div class="heading">
+        <h1>Homepage editor</h1>
+        <p class="description" id="editor-identity"></p>
+      </div>
+      <button class="button secondary" id="sign-out">Sign out</button>
+    </div>
+    <section class="panel editor stack" aria-labelledby="editor-heading">
+      <h2 id="editor-heading">Homepage headline</h2>
+      <p class="description">Changes appear on the public portal after you publish. Keep this tab open for the recovery demo.</p>
+      <form class="form" id="publish-form">
+        <label for="headline">New headline</label>
+        <textarea id="headline" name="headline" maxlength="120" required></textarea>
+        <button class="button" type="submit">Publish headline</button>
+      </form>
+      <p class="notice" id="publish-result" role="status"></p>
+      <a href="/" target="_blank" rel="noopener">Open public portal</a>
+    </section>`;
+
+  setText('#editor-identity', `Signed in as ${user.label}.`);
+  main.querySelector('#headline').value = site.headline || '';
+  attachSignOut('#publish-result');
+  onForm('#publish-form', async form => {
+    const result = await api('/api/publish', 'POST', { headline: form.get('headline') });
+    notice('#publish-result', `Published revision ${result.revisionId}. Audit event ${result.eventId}.`, 'success');
+  }, '#publish-result');
+}
+
+function addRecord(list, label, value) {
+  list.append(element('dt', label), element('dd', value));
+}
+
+function receiptRow(list, label, detail, result, tone) {
+  const copy = element('div');
+  copy.append(element('b', label), element('p', detail));
+  const item = element('li');
+  item.append(copy, element('span', result, `pill ${tone}`));
+  list.append(item);
+}
+
+function renderReceipt(incident) {
+  const list = main.querySelector('#receipt-results');
+  list.replaceChildren();
+  const receipt = incident.receipt || {};
+  receiptRow(list, 'Approved homepage', `Revision ${incident.approved.id}`,
+    receipt.restored ? 'Restored' : 'Pending', receipt.restored ? 'good' : 'warn');
+
+  const application = receipt.application;
+  receiptRow(list, 'Permit application', application?.confirmation || 'No earlier application in this incident',
+    application ? (application.retained ? 'Retained' : 'Missing') : 'No record',
+    application ? (application.retained ? 'good' : 'bad') : '');
+
+  for (const [id, label, expected] of [
+    ['old-editor', 'Former contractor', 403],
+    ['current-editor', 'Current editor', 200],
+  ]) {
+    const attempt = receipt.attempts?.[id];
+    receiptRow(list, label,
+      attempt ? dateLabel(attempt.at) : 'Publish from the editor tab after reopening',
+      attempt ? `HTTP ${attempt.status}` : 'Pending',
+      attempt ? (Number(attempt.status) === expected ? 'good' : 'bad') : '');
+  }
+
+  const lookupLink = main.querySelector('#receipt-lookup');
+  lookupLink.hidden = !application?.confirmation || incident.status !== 'reopened';
+  if (application?.confirmation) lookupLink.href = `/?confirmation=${encodeURIComponent(application.confirmation)}`;
+}
+
+function renderEvidence(incident) {
+  const event = incident.evidence?.publishEvent;
+  const account = incident.evidence?.account;
+  const records = main.querySelector('#audit-records');
+  records.replaceChildren();
+  addRecord(records, 'Publish event', event?.id || 'Unavailable');
+  addRecord(records, 'Publisher account', event?.accountId || 'Unknown');
+  if (event) addRecord(records, 'Published', dateLabel(event.at));
+  addRecord(records, 'Access record', account ? `${account.label} (${account.id})` : 'Unavailable');
+  addRecord(records, 'Assignment', account ? (account.formerContractor ? 'Ended' : 'Active') : 'Unknown');
+  addRecord(records, 'How access was obtained', 'Unknown');
+
+  const analysis = incident.analysis;
+  setText('#analysis-summary', analysis?.summary || 'Request an explanation of the revision and publishing records.');
+  const analysisProvider = main.querySelector('#analysis-provider');
+  analysisProvider.hidden = analysis?.status !== 'complete';
+  if (analysis?.status === 'complete') analysisProvider.textContent = `${analysis.provider} response`;
+  const unknowns = main.querySelector('#analysis-unknowns');
+  unknowns.replaceChildren();
+  for (const unknown of analysis?.unknowns || []) unknowns.append(element('li', unknown));
+  unknowns.hidden = unknowns.childElementCount === 0;
+
+  const analysisSources = main.querySelector('#analysis-sources');
+  analysisSources.replaceChildren();
+  if (analysis?.evidenceIds?.length) {
+    analysisSources.append('Evidence ', element('code', analysis.evidenceIds.join(', ')));
+  }
+}
+
+function recoveryPage(user, initialSite, initialIncident) {
+  main.innerHTML = `
+    <div class="title-bar">
+      <div class="heading">
+        <h1>Recovery console</h1>
+        <p class="description" id="owner-identity"></p>
+      </div>
+      <button class="button secondary" id="sign-out">Sign out</button>
+    </div>
+    <section class="control-band" aria-labelledby="site-heading">
+      <div class="small-stack">
+        <h2 id="site-heading">Resident Services</h2>
+        <p class="muted" id="site-summary"></p>
+      </div>
+      <button class="button light" id="recover">Take Back Site</button>
+    </section>
+    <p class="notice" id="recovery-result" role="status"></p>
+    <p class="empty-rule muted" id="recovery-rule"></p>
+    <section class="panel placeholder" id="no-incident" aria-labelledby="no-incident-title">
+      <h2 id="no-incident-title">No active incident</h2>
+      <p class="description">Start recovery to serve the maintenance page, preserve the publishing evidence, and check whether the approved homepage can be restored.</p>
+    </section>
+    <div class="dashboard-grid" id="incident" hidden>
+      <section class="panel stack" aria-labelledby="incident-heading">
+        <div class="section-heading">
+          <h2 id="incident-heading">Incident review</h2>
+          <span class="pill" id="incident-status"></span>
+        </div>
+        <p class="muted small mono" id="incident-id"></p>
+        <div class="revision-compare" aria-label="Homepage revisions">
+          <div class="revision before">
+            <strong id="prior-label"></strong>
+            <span id="prior-headline"></span>
+          </div>
+          <div class="revision approved">
+            <strong id="approved-label"></strong>
+            <span id="approved-headline"></span>
+          </div>
+        </div>
+        <p class="muted small" id="reopen-context"></p>
+        <div class="actions">
+          <button class="button" id="reopen">Reopen site</button>
+          <a href="/" target="_blank" rel="noopener">Open public portal</a>
+        </div>
+        <details class="evidence" id="publish-evidence">
+          <summary>View publishing evidence</summary>
+          <dl class="record" id="audit-records"></dl>
+        </details>
+        <div class="analysis">
+          <div class="section-heading">
+            <h3>Gemini explanation</h3>
+            <span class="pill good" id="analysis-provider" hidden></span>
+          </div>
+          <p class="small" id="analysis-summary"></p>
+          <ul class="muted small" id="analysis-unknowns"></ul>
+          <p class="muted small" id="analysis-sources"></p>
+          <div><button class="button secondary" id="analyze">Explain incident</button></div>
+        </div>
+      </section>
+      <section class="receipt" id="recovery-receipt" aria-labelledby="receipt-heading">
+        <div class="receipt-head">
+          <h2 id="receipt-heading">Recovery Receipt</h2>
+          <p class="muted small" id="receipt-timestamp"></p>
+        </div>
+        <ul class="receipt-list" id="receipt-results"></ul>
+        <div class="receipt-foot">
+          <button class="button secondary" id="refresh-receipt">Refresh receipt</button>
+          <a href="/" id="receipt-lookup" target="_blank" rel="noopener" hidden>Look up permit</a>
+        </div>
+      </section>
+    </div>
+    <div class="actions recovery-footer">
+      <button class="button secondary" id="reset">Reset demo</button>
+    </div>`;
+
+  setText('#owner-identity', `Signed in as ${user.label}.`);
+  attachSignOut('#recovery-result');
+
+  let site = initialSite;
+  let incident = initialIncident;
+  let busy = false;
+  const recover = main.querySelector('#recover');
+  const reopen = main.querySelector('#reopen');
+  const analyze = main.querySelector('#analyze');
+  const refresh = main.querySelector('#refresh-receipt');
+  const reset = main.querySelector('#reset');
+
+  function update() {
+    setText('#site-summary', site.mode === 'maintenance'
+      ? 'Maintenance page is live at the public address.'
+      : `Public site is live. Current revision ${site.revisionId}.`);
+    main.querySelector('#no-incident').hidden = Boolean(incident);
+    main.querySelector('#incident').hidden = !incident;
+    recover.disabled = busy || Boolean(incident) || site.mode === 'maintenance';
+    reopen.disabled = busy || incident?.status !== 'ready';
+    analyze.disabled = busy || !incident;
+    refresh.disabled = busy;
+    reset.disabled = busy;
+    if (!incident) return;
+
+    const ready = incident.status === 'ready';
+    const reopened = incident.status === 'reopened';
+    const status = main.querySelector('#incident-status');
+    status.textContent = reopened ? 'Reopened' : ready ? 'Ready to reopen' : 'Review required';
+    status.className = `pill ${reopened ? 'good' : 'warn'}`;
+    setText('#incident-id', incident.id);
+    setText('#prior-label', `Observed revision ${incident.before.id}`);
+    setText('#prior-headline', incident.before.headline);
+    setText('#approved-label', `Approved revision ${incident.approved.id}`);
+    setText('#approved-headline', incident.approved.headline);
+    setText('#reopen-context', reopened
+      ? 'The portal is live. Test publishing from both original editor tabs, then refresh the receipt.'
+      : ready
+        ? 'Review the approved headline above, then reopen the public portal.'
+        : 'The portal remains in maintenance while you review the publishing evidence.');
+    setText('#receipt-timestamp', `Maintenance started ${dateLabel(incident.maintenanceAt)}.`);
+    renderEvidence(incident);
+    renderReceipt(incident);
+  }
+
+  async function sync() {
+    const [latestSite, latestIncident] = await Promise.all([api('/api/site'), api('/api/incident')]);
+    site = latestSite;
+    incident = latestIncident.incident;
+  }
+
+  async function perform(endpoint, started, complete) {
+    busy = true;
+    notice('#recovery-result', started);
+    update();
+    try {
+      if (endpoint) {
+        const result = await api(endpoint, 'POST');
+        incident = result.incident;
+      }
+      await sync();
+      notice('#recovery-result', complete(incident), 'success');
+    } catch (error) {
+      notice('#recovery-result', error.message, 'error');
+    } finally {
+      busy = false;
+      update();
+    }
+  }
+
+  recover.addEventListener('click', () => perform('/api/recover', 'Starting recovery…', latest => latest?.status === 'ready'
+    ? 'Approved homepage restored. Review it before reopening.'
+    : 'Maintenance is active. Review the publishing evidence.'));
+  reopen.addEventListener('click', () => perform('/api/reopen', 'Reopening the portal…', () => 'Public site reopened.'));
+  analyze.addEventListener('click', () => perform('/api/incident/analyze', 'Analyzing the incident evidence…', () => 'Incident explanation updated.'));
+  refresh.addEventListener('click', () => perform(null, 'Checking latest results…', () => 'Receipt is up to date.'));
+  reset.addEventListener('click', () => {
+    if (window.confirm('Reset the fictional portal, applications, and incident records?')) {
+      perform('/api/reset', 'Resetting demo…', () => 'Demo reset.');
+    }
+  });
+
+  update();
+}
+
+async function start() {
+  const navigation = document.querySelector(`[data-nav="${['/', '/editor', '/recovery'].includes(page) ? page : '/'}"]`);
+  navigation.setAttribute('aria-current', 'page');
+
+  try {
+    if (page === '/') {
+      publicPage(await api('/api/site'));
+      return;
+    }
+
+    const owner = page === '/recovery';
+    const role = owner ? 'owner' : 'editor';
+    const title = owner ? 'Recovery console' : 'Homepage editor';
+    document.title = `${title} | Take Back Site`;
+    document.querySelector('#brand-name').textContent = 'Take Back Site';
+    const { user } = await api('/api/session');
+    if (user?.role !== role) {
+      loginPage(role, user);
+    } else if (owner) {
+      const [site, { incident }] = await Promise.all([api('/api/site'), api('/api/incident')]);
+      recoveryPage(user, site, incident);
+    } else {
+      editorPage(user, await api('/api/site'));
+    }
+  } catch {
+    main.innerHTML = `
+      <section class="panel maintenance">
+        <h1>Unable to load this page</h1>
+        <p class="description">Reload the page to try again.</p>
+        <div><button class="button secondary" id="reload">Reload page</button></div>
+      </section>`;
+    main.querySelector('#reload').addEventListener('click', () => window.location.reload());
+  } finally {
+    main.setAttribute('aria-busy', 'false');
+  }
+}
+
+start();
