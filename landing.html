@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#151913">
+  <meta name="description" content="Run a recovery drill. Restore an approved webpage after an unexpected edit and check that the resident's permit survives.">
+  <title>Way Back | Website recovery drill</title>
+  <link rel="stylesheet" href="/landing.css">
+  <link rel="stylesheet" href="/rig.css">
+  <script src="/rig.js" defer></script>
+  <script src="/landing.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="site-header">
+    <div class="shell header-row">
+      <a class="wordmark" href="/" aria-label="Way Back home">
+        <span class="wordmark-icon" aria-hidden="true"></span>
+        <span>Way Back</span>
+      </a>
+      <nav aria-label="Way Back">
+        <a href="/portal">Sample portal</a>
+        <a href="/recovery">Recovery console</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" tabindex="-1">
+    <section class="shell hero" aria-labelledby="hero-title">
+      <div class="hero-copy">
+        <h1 id="hero-title">Restore the page.<br>Keep the permits.</h1>
+        <p>A former editor changed a public permit site. Take it back, then verify that residents can still find their applications.</p>
+        <button id="run-drill" class="button button-amber" type="button" aria-controls="drill" aria-expanded="false">Run recovery drill</button>
+        <p class="hero-note">Your drill uses a separate sample portal.</p>
+        <p id="hero-feedback" class="hero-feedback" role="status"></p>
+        <noscript><p class="hero-note">Enable JavaScript in your browser to run the drill.</p></noscript>
+      </div>
+      <div class="hero-visual">
+        <div id="recovery-rig"></div>
+      </div>
+    </section>
+
+    <section class="shell checkpoint-line" aria-label="What the drill checks">
+      <div class="checkpoint">
+        <span class="checkpoint-icon checkpoint-page" aria-hidden="true"></span>
+        <div><h2>Page</h2><p>Restore the approved revision.</p></div>
+      </div>
+      <div class="checkpoint">
+        <span class="checkpoint-icon checkpoint-access" aria-hidden="true"></span>
+        <div><h2>Access</h2><p>Check who can still publish.</p></div>
+      </div>
+      <div class="checkpoint">
+        <span class="checkpoint-icon checkpoint-record" aria-hidden="true"></span>
+        <div><h2>Permit</h2><p>Look up the original record.</p></div>
+      </div>
+    </section>
+
+    <section id="drill" class="drill" aria-labelledby="drill-title" hidden>
+      <div class="shell drill-inner">
+        <header class="drill-header">
+          <div>
+            <h2 id="drill-title" tabindex="-1">Recovery drill</h2>
+            <p id="drill-scenario"></p>
+          </div>
+          <div class="scenario-controls">
+            <button id="drill-missing" class="button button-quiet" type="button">Try missing evidence</button>
+            <button id="drill-restart" class="button button-quiet" type="button">Start again</button>
+          </div>
+        </header>
+
+        <ol id="drill-steps" class="drill-steps" aria-label="Recovery progress">
+          <li data-step="changed"><span class="step-number">1</span><span>Change detected</span></li>
+          <li data-step="contained"><span class="step-number">2</span><span>Contain and restore</span></li>
+          <li data-step="reopened"><span class="step-number">3</span><span>Reopen portal</span></li>
+          <li data-step="verified"><span class="step-number">4</span><span>Verify recovery</span></li>
+        </ol>
+
+        <div class="drill-grid">
+          <div class="drill-action-panel">
+            <p id="drill-phase" class="drill-phase"></p>
+            <h3 id="drill-action-title" tabindex="-1"></h3>
+            <p id="drill-description" class="drill-description"></p>
+            <div class="drill-actions">
+              <button id="drill-contain" class="button button-ink" type="button" hidden>Contain and restore</button>
+              <button id="drill-reopen" class="button button-ink" type="button" hidden>Reopen portal</button>
+              <button id="drill-verify" class="button button-ink" type="button" hidden>Verify recovery</button>
+            </div>
+            <p id="drill-feedback" class="drill-feedback" role="status"></p>
+          </div>
+
+          <div class="drill-inspector">
+            <div id="drill-rig" hidden></div>
+            <section class="portal-snapshot" aria-labelledby="portal-title">
+              <header>
+                <h3 id="portal-title">Permit portal</h3>
+                <span id="portal-result" class="readout"></span>
+              </header>
+              <p id="portal-headline" class="portal-headline"></p>
+              <dl class="portal-metadata">
+                <div><dt>Current revision</dt><dd id="portal-revision"></dd></div>
+                <div><dt>Original permit</dt><dd id="permit-confirmation"></dd></div>
+              </dl>
+              <details id="drill-evidence" class="drill-evidence">
+                <summary>See recovery evidence</summary>
+                <dl class="portal-metadata evidence-metadata">
+                  <div><dt>Publishing event</dt><dd id="evidence-event"></dd></div>
+                  <div><dt>Observed revision</dt><dd id="evidence-observed"></dd></div>
+                  <div><dt>Approved revision</dt><dd id="evidence-approved"></dd></div>
+                </dl>
+                <ul id="evidence-checks" class="evidence-checks"></ul>
+              </details>
+            </section>
+          </div>
+        </div>
+
+        <section id="drill-receipt" class="drill-receipt" aria-labelledby="receipt-title" hidden>
+          <h3 id="receipt-title">Recovery receipt</h3>
+          <dl class="receipt-grid">
+            <div><dt>Former editor</dt><dd id="former-result"></dd></div>
+            <div><dt>Current editor</dt><dd id="current-result"></dd></div>
+            <div><dt>Original permit</dt><dd id="permit-result"></dd></div>
+          </dl>
+        </section>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="shell footer-row">
+      <span>Way Back</span>
+      <span>Fictional permit records for the GDG Buildathon</span>
+    </div>
+  </footer>
+</body>
+</html>

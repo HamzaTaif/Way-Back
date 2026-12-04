@@ -7,6 +7,9 @@ const hosted = Boolean(process.env.K_SERVICE || process.env.NODE_ENV === 'produc
 const port = Number(process.env.PORT ?? 4173);
 const sessionLifetime = 8 * 60 * 60 * 1000;
 const cookieName = 'wayback_session';
+const drillCookieName = 'wayback_drill';
+const drillLifetime = 30 * 60 * 1000;
+const maxDrills = 256;
 const accounts = new Map([
   ['owner', { id: 'owner', label: 'Recovery owner', role: 'owner', password: process.env.DEMO_OWNER_PASSWORD ?? (hosted ? '' : 'owner-local-demo') }],
   ['old-editor', { id: 'old-editor', label: 'Former contractor', role: 'editor', formerContractor: true, password: process.env.DEMO_OLD_EDITOR_PASSWORD ?? (hosted ? '' : 'former-local-demo') }],
@@ -22,9 +25,14 @@ if (hosted) {
 
 const approved = Object.freeze({ id: 'rev-42', headline: 'Apply for a resident permit' });
 const staticFiles = new Map([
-  ['/', ['index.html', 'text/html; charset=utf-8']],
+  ['/', ['landing.html', 'text/html; charset=utf-8']],
+  ['/portal', ['index.html', 'text/html; charset=utf-8']],
   ['/editor', ['index.html', 'text/html; charset=utf-8']],
   ['/recovery', ['index.html', 'text/html; charset=utf-8']],
+  ['/landing.css', ['landing.css', 'text/css; charset=utf-8']],
+  ['/landing.js', ['landing.js', 'text/javascript; charset=utf-8']],
+  ['/rig.css', ['rig.css', 'text/css; charset=utf-8']],
+  ['/rig.js', ['rig.js', 'text/javascript; charset=utf-8']],
   ['/styles.css', ['styles.css', 'text/css; charset=utf-8']],
   ['/recovery-map.css', ['recovery-map.css', 'text/css; charset=utf-8']],
   ['/recovery-map.js', ['recovery-map.js', 'text/javascript; charset=utf-8']],
@@ -36,6 +44,7 @@ const publicHeaders = {
   'X-Content-Type-Options': 'nosniff',
 };
 const sessions = new Map();
+const drills = new Map();
 const recoveryAgents = [
   { id: 'investigate', label: 'Incident Analyst' },
   { id: 'scope', label: 'Recovery Scope' },
@@ -99,9 +108,14 @@ function field(value, max, label) {
   return value.trim();
 }
 
-function sessionToken(req) {
+function cookieToken(req, name) {
+  const prefix = `${name}=`;
   return req.headers.cookie?.split(';').map((cookie) => cookie.trim())
-    .find((cookie) => cookie.startsWith(`${cookieName}=`))?.slice(cookieName.length + 1);
+    .find((cookie) => cookie.startsWith(prefix))?.slice(prefix.length);
+}
+
+function sessionToken(req) {
+  return cookieToken(req, cookieName);
 }
 
 function activeSession(req) {
@@ -159,9 +173,9 @@ async function signIn(req, res) {
   send(res, 200, { user: userView(account) }, { 'Set-Cookie': cookie(token, sessionLifetime / 1000) });
 }
 
-function recordAttempt(accountId, status) {
-  if (demo.incident?.status === 'reopened') {
-    demo.incident.receipt.attempts[accountId] = { status, at: new Date().toISOString() };
+function recordAttempt(state, accountId, status) {
+  if (state.incident?.status === 'reopened') {
+    state.incident.receipt.attempts[accountId] = { status, at: new Date().toISOString() };
   }
 }
 
@@ -174,28 +188,45 @@ async function publish(req, res) {
 
   // The grant check, revision change, and event write have no async gap.
   if (activeSession(req) !== session) throw new RequestError(401, 'sign_in_required', 'Sign in to continue.');
-  if (session.revokedAt || !demo.publishingGrants.has(account.id)) {
-    recordAttempt(account.id, 403);
+  send(res, 200, publishRevision(demo, session, headline));
+}
+
+function publishRevision(state, session, headline) {
+  const accountId = session.accountId;
+  if (session.revokedAt || !state.publishingGrants.has(accountId)) {
+    recordAttempt(state, accountId, 403);
     throw new RequestError(403, 'publishing_access_removed', 'Publishing access was removed and the former editor session was revoked.');
   }
-  if (demo.mode === 'maintenance') throw new RequestError(409, 'publishing_paused', 'Publishing is paused during recovery.');
+  if (state.mode === 'maintenance') throw new RequestError(409, 'publishing_paused', 'Publishing is paused during recovery.');
 
-  const revisionId = `rev-${demo.nextRevision++}`;
-  const event = { id: `evt-${revisionId}`, accountId: account.id, revisionId, at: new Date().toISOString() };
-  demo.revision = { id: revisionId, headline };
-  demo.events.set(revisionId, event);
-  recordAttempt(account.id, 200);
-  send(res, 200, { revisionId, headline, eventId: event.id });
+  const revisionId = `rev-${state.nextRevision++}`;
+  const event = { id: `evt-${revisionId}`, accountId, revisionId, at: new Date().toISOString() };
+  state.revision = { id: revisionId, headline };
+  state.events.set(revisionId, event);
+  recordAttempt(state, accountId, 200);
+  return { revisionId, headline, eventId: event.id };
 }
 
 async function apply(req, res) {
   field((await body(req)).name, 120, 'Demo name');
-  if (demo.mode === 'maintenance') throw new RequestError(503, 'site_in_maintenance', 'Applications reopen when service is restored.');
+  send(res, 201, createApplication(demo));
+}
+
+function createApplication(state) {
+  if (state.mode === 'maintenance') throw new RequestError(503, 'site_in_maintenance', 'Applications reopen when service is restored.');
   const confirmation = `P-${randomBytes(8).toString('hex').toUpperCase()}`;
   const application = { confirmation, submittedAt: new Date().toISOString() };
-  demo.applications.set(confirmation, application);
-  demo.latestApplication = application;
-  send(res, 201, application);
+  state.applications.set(confirmation, application);
+  state.latestApplication = application;
+  return application;
+}
+
+function publicRevision(state) {
+  return {
+    mode: state.mode,
+    headline: state.mode === 'live' ? state.revision.headline : null,
+    revisionId: state.mode === 'live' ? state.revision.id : null,
+  };
 }
 
 function fingerprint(value) {
@@ -216,20 +247,20 @@ function initialAgentRun() {
   };
 }
 
-function recover() {
-  if (demo.incident) return demo.incident;
+function recover(state = demo, editorSessions = sessions) {
+  if (state.incident) return state.incident;
 
   const startedAt = new Date().toISOString();
-  demo.mode = 'maintenance';
-  const before = demo.revision;
-  const publishEvent = demo.events.get(before.id) ?? null;
+  state.mode = 'maintenance';
+  const before = state.revision;
+  const publishEvent = state.events.get(before.id) ?? null;
   const actor = accounts.get(publishEvent?.accountId);
   const account = actor ? { id: actor.id, label: actor.label, formerContractor: actor.formerContractor } : null;
   const matched = Boolean(publishEvent?.revisionId === before.id && account?.id === publishEvent.accountId);
   const eligible = matched && account.formerContractor === true;
-  const existingApplication = demo.latestApplication;
-  const applicationCount = demo.applications.size;
-  const applicationsBefore = fingerprint([...demo.applications]);
+  const existingApplication = state.latestApplication;
+  const applicationCount = state.applications.size;
+  const applicationsBefore = fingerprint([...state.applications]);
   const incident = {
     id: `INC-${randomBytes(4).toString('hex').toUpperCase()}`,
     startedAt,
@@ -249,25 +280,25 @@ function recover() {
     analysis: null,
     agentRun: initialAgentRun(),
   };
-  demo.incident = incident;
+  state.incident = incident;
 
   let revokedSessions = 0;
   if (eligible) {
-    demo.publishingGrants.delete(account.id);
-    demo.disabledAccounts.add(account.id);
-    for (const session of sessions.values()) {
+    state.publishingGrants.delete(account.id);
+    state.disabledAccounts.add(account.id);
+    for (const session of editorSessions.values()) {
       if (session.accountId === account.id && session.expiresAt > Date.now() && !session.revokedAt) {
         session.revokedAt = startedAt;
         revokedSessions += 1;
       }
     }
-    demo.revision = approved;
-    incident.fingerprints.restored = fingerprint(demo.revision.headline);
-    incident.receipt.restored = demo.revision.id === approved.id && incident.fingerprints.restored === incident.fingerprints.approved;
+    state.revision = approved;
+    incident.fingerprints.restored = fingerprint(state.revision.headline);
+    incident.receipt.restored = state.revision.id === approved.id && incident.fingerprints.restored === incident.fingerprints.approved;
   }
-  const recordsPreserved = applicationsBefore === fingerprint([...demo.applications]);
+  const recordsPreserved = applicationsBefore === fingerprint([...state.applications]);
   if (existingApplication) {
-    const found = demo.applications.get(existingApplication.confirmation);
+    const found = state.applications.get(existingApplication.confirmation);
     incident.receipt.application.retained = recordsPreserved && found?.submittedAt === existingApplication.submittedAt;
   }
   const checks = [
@@ -290,19 +321,19 @@ function recover() {
   return incident;
 }
 
-function reopen() {
-  const incident = demo.incident;
+function reopen(state = demo) {
+  const incident = state.incident;
   if (incident?.status === 'reopened') return incident;
   if (incident?.status !== 'ready') throw new RequestError(409, 'recovery_not_ready', 'Resolve the recovery checks before reopening.');
   const accountId = incident.evidence.account?.id;
-  if (demo.revision.id !== incident.approved.id || fingerprint(demo.revision.headline) !== incident.fingerprints.approved
-    || !demo.disabledAccounts.has(accountId) || demo.publishingGrants.has(accountId)) {
+  if (state.revision.id !== incident.approved.id || fingerprint(state.revision.headline) !== incident.fingerprints.approved
+    || !state.disabledAccounts.has(accountId) || state.publishingGrants.has(accountId)) {
     incident.status = 'review';
     throw new RequestError(409, 'recovery_check_changed', 'The approved content or editor access changed. Keep the portal in maintenance and review the evidence.');
   }
   incident.status = 'reopened';
   incident.reopenedAt = new Date().toISOString();
-  demo.mode = 'live';
+  state.mode = 'live';
   return incident;
 }
 
@@ -366,17 +397,167 @@ async function analyze() {
   return incident;
 }
 
+function activeDrill(req) {
+  const token = cookieToken(req, drillCookieName);
+  const drill = drills.get(token);
+  if (!drill) return null;
+  if (drill.expiresAt <= Date.now()) {
+    drills.delete(token);
+    return null;
+  }
+  return drill;
+}
+
+function beginDrill(req, scenario) {
+  if (scenario !== 'former-editor' && scenario !== 'missing-evidence') {
+    throw new RequestError(400, 'invalid_scenario', 'Choose one of the available drill scenarios.');
+  }
+
+  const now = Date.now();
+  drills.delete(cookieToken(req, drillCookieName));
+  for (const [token, drill] of drills) {
+    if (drill.expiresAt <= now) drills.delete(token);
+  }
+  if (drills.size >= maxDrills) drills.delete(drills.keys().next().value);
+
+  const expiresAt = now + drillLifetime;
+  const state = freshDemo();
+  const editorSessions = new Map(['old-editor', 'current-editor'].map((accountId) => [accountId, { accountId, expiresAt }]));
+  const permit = createApplication(state);
+  const headline = 'Permit applications are suspended';
+  if (scenario === 'former-editor') {
+    publishRevision(state, editorSessions.get('old-editor'), headline);
+  } else {
+    // This fictional revision is deliberately seeded without an audit event.
+    state.revision = { id: `rev-${state.nextRevision++}`, headline };
+  }
+
+  const token = randomBytes(24).toString('hex');
+  const drill = { scenario, state, editorSessions, permit, expiresAt, observedStatus: null, permitStatus: null };
+  drills.set(token, drill);
+  return { token, drill };
+}
+
+function drillSnapshot(drill) {
+  if (!drill) return null;
+  const { state, permit } = drill;
+  const { incident } = state;
+  const formerStatus = incident?.receipt.attempts['old-editor']?.status ?? null;
+  const currentStatus = incident?.receipt.attempts['current-editor']?.status ?? null;
+  const event = incident?.evidence.publishEvent ?? state.events.get(state.revision.id);
+  const verified = formerStatus === 403 && currentStatus === 200 && drill.permitStatus === 200
+    && drill.observedStatus === 200;
+  let phase = 'changed';
+  if (incident?.status === 'ready') phase = 'contained';
+  if (incident?.status === 'review') phase = 'review';
+  if (incident?.status === 'reopened') phase = verified ? 'verified' : 'reopened';
+
+  return {
+    scenario: drill.scenario,
+    phase,
+    portal: {
+      ...publicRevision(state), status: state.mode === 'maintenance' ? 503 : 200,
+      observedStatus: drill.observedStatus,
+    },
+    permit: {
+      confirmation: permit.confirmation, retained: incident?.receipt.application?.retained ?? null,
+      checked: drill.permitStatus === 200,
+    },
+    evidence: {
+      eventId: event?.id ?? null,
+      observedRevision: incident?.before.id ?? state.revision.id,
+      approvedRevision: approved.id,
+      accountRestricted: state.disabledAccounts.has('old-editor'),
+      checks: incident?.checks ?? [],
+    },
+    receipt: { formerStatus, currentStatus, permitStatus: drill.permitStatus },
+  };
+}
+
+function requireDrillReopened(drill) {
+  if (drill.state.incident?.status !== 'reopened') {
+    throw new RequestError(409, 'drill_not_reopened', 'Reopen the drill portal before running verification.');
+  }
+}
+
+function verifyDrillEditor(drill, accountId) {
+  requireDrillReopened(drill);
+  const { state, editorSessions } = drill;
+  const previous = state.incident.receipt.attempts[accountId];
+  if (previous) return previous.status;
+  try {
+    // Re-publish the approved text so the authorized editor demonstrates access without changing the restored page.
+    publishRevision(state, editorSessions.get(accountId), approved.headline);
+    return 200;
+  } catch (error) {
+    if (error instanceof RequestError && error.status === 403) return 403;
+    throw error;
+  }
+}
+
+async function handleDrill(req, res, route) {
+  if (route === 'POST /api/drill') {
+    const { scenario } = await body(req);
+    const { token, drill } = beginDrill(req, scenario);
+    const maxAge = drillLifetime / 1000;
+    return send(res, 201, { drill: drillSnapshot(drill) }, {
+      'Set-Cookie': `${drillCookieName}=${token}; HttpOnly; SameSite=Strict; Path=/api/drill; Max-Age=${maxAge}${hosted ? '; Secure' : ''}`,
+    });
+  }
+
+  const drill = activeDrill(req);
+  if (route === 'GET /api/drill') return send(res, 200, { drill: drillSnapshot(drill) });
+  if (!drill) throw new RequestError(410, 'drill_expired', 'Your drill expired. Start a new one to continue.');
+
+  let status = 200;
+  switch (route) {
+    case 'POST /api/drill/contain':
+      recover(drill.state, drill.editorSessions);
+      break;
+    case 'POST /api/drill/reopen':
+      reopen(drill.state);
+      break;
+    case 'GET /api/drill/portal':
+      status = drill.state.mode === 'maintenance' ? 503 : 200;
+      drill.observedStatus = status;
+      break;
+    case 'POST /api/drill/verify/former':
+      status = verifyDrillEditor(drill, 'old-editor');
+      break;
+    case 'POST /api/drill/verify/current':
+      status = verifyDrillEditor(drill, 'current-editor');
+      break;
+    case 'GET /api/drill/permit':
+      requireDrillReopened(drill);
+      status = drill.state.applications.get(drill.permit.confirmation)?.submittedAt === drill.permit.submittedAt ? 200 : 404;
+      drill.permitStatus = status;
+      break;
+    default:
+      throw new RequestError(404, 'not_found', 'This drill action does not exist.');
+  }
+  return send(res, status, { drill: drillSnapshot(drill) });
+}
+
 async function handle(req, res) {
-  const path = new URL(req.url, 'http://localhost').pathname;
+  const url = new URL(req.url, 'http://localhost');
+  const path = url.pathname;
   const route = `${req.method} ${path}`;
 
   if (req.method !== 'GET' && ['cross-site', 'same-site'].includes(req.headers['sec-fetch-site'])) {
     throw new RequestError(403, 'cross_origin_request', 'Open the demo directly to make changes.');
   }
 
+  if (path === '/api/drill' || path.startsWith('/api/drill/')) return handleDrill(req, res, route);
+
+  if (route === 'GET /' && url.searchParams.has('confirmation')) {
+    const confirmation = url.searchParams.get('confirmation');
+    res.writeHead(302, { ...publicHeaders, Location: `/portal?confirmation=${encodeURIComponent(confirmation)}` });
+    return res.end();
+  }
+
   switch (route) {
     case 'GET /healthz': return send(res, 200, { ok: true });
-    case 'GET /api/site': return send(res, 200, { mode: demo.mode, headline: demo.mode === 'live' ? demo.revision.headline : null, revisionId: demo.mode === 'live' ? demo.revision.id : null });
+    case 'GET /api/site': return send(res, 200, publicRevision(demo));
     case 'GET /api/session': return send(res, 200, { user: userView(getAccount(req)) });
     case 'POST /api/session': return signIn(req, res);
     case 'DELETE /api/session':
@@ -414,7 +595,7 @@ async function handle(req, res) {
   if (file) {
     const [filename, type] = file;
     const contents = await readFile(new URL(`./${filename}`, import.meta.url));
-    const maintenance = path === '/' && demo.mode === 'maintenance';
+    const maintenance = path === '/portal' && demo.mode === 'maintenance';
     res.writeHead(maintenance ? 503 : 200, {
       ...publicHeaders,
       'Content-Type': type,

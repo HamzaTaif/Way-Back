@@ -1,6 +1,6 @@
 const main = document.querySelector('#main');
-const page = window.location.pathname.replace(/\/$/, '') || '/';
-document.body.dataset.page = page === '/' ? 'portal' : page.slice(1);
+const page = window.location.pathname.replace(/\/$/, '') || '/portal';
+document.body.dataset.page = page.slice(1);
 const dayAndTime = new Intl.DateTimeFormat(undefined, {
   dateStyle: 'medium',
   timeStyle: 'medium',
@@ -234,7 +234,7 @@ function editorPage(user, site) {
       <section class="preview-sheet" aria-label="Public homepage draft">
         <div class="preview-masthead"><strong>Resident Services</strong><span>Draft preview</span></div>
         <h2 id="headline-preview"></h2>
-        <a href="/" target="_blank" rel="noopener">Open public portal</a>
+        <a href="/portal" target="_blank" rel="noopener">Open public portal</a>
       </section>
     </div>`;
 
@@ -369,7 +369,7 @@ function renderReceipt(incident) {
 
   const lookupLink = main.querySelector('#receipt-lookup');
   lookupLink.hidden = !application?.confirmation || incident.status !== 'reopened';
-  if (application?.confirmation) lookupLink.href = `/?confirmation=${encodeURIComponent(application.confirmation)}`;
+  if (application?.confirmation) lookupLink.href = `/portal?confirmation=${encodeURIComponent(application.confirmation)}`;
 }
 
 function renderEvidence(incident) {
@@ -478,7 +478,7 @@ function recoveryPage(user, initialSite, initialIncident) {
         <p class="muted" id="site-summary"></p>
       </div>
       <div class="site-action">
-        <a href="/" target="_blank" rel="noopener">Open public portal</a>
+        <a href="/portal" target="_blank" rel="noopener">Open public portal</a>
         <button class="button light" id="recover">Take Back Site</button>
       </div>
     </section>
@@ -548,7 +548,7 @@ function recoveryPage(user, initialSite, initialIncident) {
             <button class="button secondary" id="refresh-receipt">Refresh receipt</button>
             <button class="button secondary" id="download-receipt" hidden>Download receipt</button>
           </div>
-          <a href="/" id="receipt-lookup" target="_blank" rel="noopener" hidden>Look up permit</a>
+          <a href="/portal" id="receipt-lookup" target="_blank" rel="noopener" hidden>Look up permit</a>
         </div>
       </section>
     </div>
@@ -726,11 +726,11 @@ function recoveryPage(user, initialSite, initialIncident) {
 }
 
 async function start() {
-  const navigation = document.querySelector(`[data-nav="${['/', '/editor', '/recovery'].includes(page) ? page : '/'}"]`);
+  const navigation = document.querySelector(`[data-nav="${['/portal', '/editor', '/recovery'].includes(page) ? page : '/portal'}"]`);
   navigation.setAttribute('aria-current', 'page');
 
   try {
-    if (page === '/') {
+    if (page === '/portal') {
       publicPage(await api('/api/site'));
       return;
     }
