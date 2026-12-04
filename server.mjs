@@ -1,7 +1,7 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
-import { analyzeIncident } from './analysis.mjs';
+import { runRecoveryAgent } from './analysis.mjs';
 
 const hosted = Boolean(process.env.K_SERVICE || process.env.NODE_ENV === 'production');
 const port = Number(process.env.PORT ?? 4173);
@@ -36,6 +36,11 @@ const publicHeaders = {
   'X-Content-Type-Options': 'nosniff',
 };
 const sessions = new Map();
+const recoveryAgents = [
+  { id: 'investigate', label: 'Incident Analyst' },
+  { id: 'scope', label: 'Recovery Scope' },
+  { id: 'verify', label: 'Verification Agent' },
+];
 
 function freshDemo() {
   return {
@@ -44,6 +49,7 @@ function freshDemo() {
     nextRevision: 43,
     events: new Map(),
     publishingGrants: new Set(['old-editor', 'current-editor']),
+    disabledAccounts: new Set(),
     applications: new Map(),
     latestApplication: null,
     incident: null,
@@ -51,7 +57,7 @@ function freshDemo() {
 }
 
 let demo = freshDemo();
-let analysisWork = null;
+let agentWork = null;
 
 class RequestError extends Error {
   constructor(status, code, message) {
@@ -98,7 +104,7 @@ function sessionToken(req) {
     .find((cookie) => cookie.startsWith(`${cookieName}=`))?.slice(cookieName.length + 1);
 }
 
-function getAccount(req) {
+function activeSession(req) {
   const token = sessionToken(req);
   const session = sessions.get(token);
   if (!session) return null;
@@ -106,7 +112,12 @@ function getAccount(req) {
     sessions.delete(token);
     return null;
   }
-  return accounts.get(session.accountId);
+  return session;
+}
+
+function getAccount(req) {
+  const session = activeSession(req);
+  return session && !session.revokedAt ? accounts.get(session.accountId) : null;
 }
 
 function requireRole(req, role) {
@@ -136,6 +147,9 @@ async function signIn(req, res) {
   if (!account || typeof input.password !== 'string' || !passwordsMatch(input.password, account.password)) {
     throw new RequestError(401, 'invalid_credentials', 'Check the selected account and its demo password.');
   }
+  if (demo.disabledAccounts.has(account.id)) {
+    throw new RequestError(403, 'account_disabled', 'This account was disabled during recovery.');
+  }
   for (const [token, session] of sessions) {
     if (session.expiresAt <= Date.now()) sessions.delete(token);
   }
@@ -152,13 +166,17 @@ function recordAttempt(accountId, status) {
 }
 
 async function publish(req, res) {
-  const account = requireRole(req, 'editor');
+  const session = activeSession(req);
+  const account = accounts.get(session?.accountId);
+  if (!account) throw new RequestError(401, 'sign_in_required', 'Sign in to continue.');
+  if (account.role !== 'editor') throw new RequestError(403, 'role_required', 'This action requires the editor role.');
   const headline = field((await body(req)).headline, 120, 'Headline');
 
   // The grant check, revision change, and event write have no async gap.
-  if (!demo.publishingGrants.has(account.id)) {
+  if (activeSession(req) !== session) throw new RequestError(401, 'sign_in_required', 'Sign in to continue.');
+  if (session.revokedAt || !demo.publishingGrants.has(account.id)) {
     recordAttempt(account.id, 403);
-    throw new RequestError(403, 'publishing_access_removed', 'Publishing access was removed for this account.');
+    throw new RequestError(403, 'publishing_access_removed', 'Publishing access was removed and the former editor session was revoked.');
   }
   if (demo.mode === 'maintenance') throw new RequestError(409, 'publishing_paused', 'Publishing is paused during recovery.');
 
@@ -180,6 +198,24 @@ async function apply(req, res) {
   send(res, 201, application);
 }
 
+function fingerprint(value) {
+  return createHash('sha256').update(JSON.stringify(value)).digest('hex');
+}
+
+function queuedAgent({ id, label }) {
+  return {
+    id, label, status: 'queued', startedAt: null, finishedAt: null,
+    provider: null, summary: null, evidenceIds: [], unknowns: [], finding: null, responseId: null,
+  };
+}
+
+function initialAgentRun() {
+  return {
+    status: 'idle', startedAt: null, finishedAt: null, verification: null,
+    agents: recoveryAgents.map(queuedAgent),
+  };
+}
+
 function recover() {
   if (demo.incident) return demo.incident;
 
@@ -189,7 +225,11 @@ function recover() {
   const publishEvent = demo.events.get(before.id) ?? null;
   const actor = accounts.get(publishEvent?.accountId);
   const account = actor ? { id: actor.id, label: actor.label, formerContractor: actor.formerContractor } : null;
+  const matched = Boolean(publishEvent?.revisionId === before.id && account?.id === publishEvent.accountId);
+  const eligible = matched && account.formerContractor === true;
   const existingApplication = demo.latestApplication;
+  const applicationCount = demo.applications.size;
+  const applicationsBefore = fingerprint([...demo.applications]);
   const incident = {
     id: `INC-${randomBytes(4).toString('hex').toUpperCase()}`,
     startedAt,
@@ -199,25 +239,54 @@ function recover() {
     before,
     approved,
     evidence: { publishEvent, account },
+    fingerprints: { observed: fingerprint(before.headline), approved: fingerprint(approved.headline), restored: null },
+    checks: [],
     receipt: {
       restored: false,
       application: existingApplication ? { confirmation: existingApplication.confirmation, retained: false } : null,
       attempts: { 'old-editor': null, 'current-editor': null },
     },
     analysis: null,
+    agentRun: initialAgentRun(),
   };
   demo.incident = incident;
 
-  if (publishEvent?.revisionId === before.id && account?.formerContractor) {
+  let revokedSessions = 0;
+  if (eligible) {
     demo.publishingGrants.delete(account.id);
-    demo.revision = approved;
-    incident.receipt.restored = demo.revision.id === approved.id && demo.revision.headline === approved.headline;
-    if (existingApplication) {
-      const found = demo.applications.get(existingApplication.confirmation);
-      incident.receipt.application.retained = found?.submittedAt === existingApplication.submittedAt;
+    demo.disabledAccounts.add(account.id);
+    for (const session of sessions.values()) {
+      if (session.accountId === account.id && session.expiresAt > Date.now() && !session.revokedAt) {
+        session.revokedAt = startedAt;
+        revokedSessions += 1;
+      }
     }
-    if (incident.receipt.restored && incident.receipt.application?.retained !== false) incident.status = 'ready';
+    demo.revision = approved;
+    incident.fingerprints.restored = fingerprint(demo.revision.headline);
+    incident.receipt.restored = demo.revision.id === approved.id && incident.fingerprints.restored === incident.fingerprints.approved;
   }
+  const recordsPreserved = applicationsBefore === fingerprint([...demo.applications]);
+  if (existingApplication) {
+    const found = demo.applications.get(existingApplication.confirmation);
+    incident.receipt.application.retained = recordsPreserved && found?.submittedAt === existingApplication.submittedAt;
+  }
+  const checks = [
+    { id: 'maintenance', label: 'Maintenance', status: 'passed', detail: 'The server switched the public portal to maintenance.' },
+    { id: 'publishing-event', label: 'Publishing event', status: matched ? 'passed' : 'review',
+      detail: matched ? `${publishEvent.id} matches ${before.id}.` : 'No publishing event matches the observed revision and account.' },
+    { id: 'account-eligibility', label: 'Account status', status: eligible ? 'passed' : 'review',
+      detail: eligible ? 'The publishing account belongs to a former contractor.' : 'The records do not establish an eligible former contractor account.' },
+    { id: 'publishing-access', label: 'Publishing access', status: eligible ? 'passed' : 'review',
+      detail: eligible ? 'Account disabled and publishing grant removed.' : 'The publishing grant was left in place pending review.' },
+    { id: 'sessions', label: 'Editor sessions', status: eligible ? 'passed' : 'review',
+      detail: eligible ? `${revokedSessions} active former-contractor ${revokedSessions === 1 ? 'session' : 'sessions'} revoked.` : 'Sessions were left in place pending review.' },
+    { id: 'approved-content', label: 'Approved revision', status: incident.receipt.restored ? 'passed' : 'review',
+      detail: incident.receipt.restored ? 'The restored headline’s SHA-256 fingerprint matches the approved revision.' : 'The approved revision has not been restored.' },
+    { id: 'permit-record', label: 'Permit records', status: recordsPreserved ? (applicationCount ? 'passed' : 'not_applicable') : 'review',
+      detail: applicationCount ? `${applicationCount} ${applicationCount === 1 ? 'record checked' : 'records checked'} against their pre-recovery fingerprint.` : 'No application existed at the start of recovery.' },
+  ];
+  incident.checks = checks;
+  if (checks.every((check) => check.status !== 'review')) incident.status = 'ready';
   return incident;
 }
 
@@ -225,25 +294,73 @@ function reopen() {
   const incident = demo.incident;
   if (incident?.status === 'reopened') return incident;
   if (incident?.status !== 'ready') throw new RequestError(409, 'recovery_not_ready', 'Resolve the recovery checks before reopening.');
+  const accountId = incident.evidence.account?.id;
+  if (demo.revision.id !== incident.approved.id || fingerprint(demo.revision.headline) !== incident.fingerprints.approved
+    || !demo.disabledAccounts.has(accountId) || demo.publishingGrants.has(accountId)) {
+    incident.status = 'review';
+    throw new RequestError(409, 'recovery_check_changed', 'The approved content or editor access changed. Keep the portal in maintenance and review the evidence.');
+  }
   incident.status = 'reopened';
   incident.reopenedAt = new Date().toISOString();
   demo.mode = 'live';
   return incident;
 }
 
+function verificationPhase(incident) {
+  if (incident.status === 'review') return 'blocked';
+  const attempts = incident.receipt.attempts;
+  return incident.status === 'reopened' && attempts['old-editor'] && attempts['current-editor']
+    ? 'end_to_end' : 'readiness';
+}
+
+async function performAgentRun(incident, selected, signal) {
+  const { agentRun } = incident;
+  agentRun.status = 'running';
+  agentRun.startedAt = new Date().toISOString();
+  agentRun.finishedAt = null;
+  for (const agent of selected) Object.assign(agent, queuedAgent(agent));
+  for (const agent of selected) {
+    if (signal.aborted) return;
+    agent.status = 'running';
+    agent.startedAt = new Date().toISOString();
+    agent.finishedAt = null;
+    const prior = agentRun.agents.slice(0, agentRun.agents.indexOf(agent));
+    const verification = agent.id === 'verify' ? verificationPhase(incident) : null;
+    let result;
+    try {
+      result = await runRecoveryAgent(agent.id, incident, prior, { signal });
+    } catch {
+      result = { status: 'unavailable', provider: null, summary: 'The agent stopped before returning a usable result.', evidenceIds: [], unknowns: [], finding: null };
+    }
+    if (signal.aborted) return;
+    Object.assign(agent, result, { finishedAt: new Date().toISOString() });
+    if (agent.id === 'verify') agentRun.verification = verification;
+    if (agent.id === 'investigate') incident.analysis = result;
+  }
+  const complete = agentRun.agents.filter((agent) => agent.status === 'complete').length;
+  agentRun.status = complete === recoveryAgents.length ? 'complete' : complete ? 'partial' : 'unavailable';
+  agentRun.finishedAt = new Date().toISOString();
+}
+
 async function analyze() {
   const incident = demo.incident;
   if (!incident) throw new RequestError(409, 'no_incident', 'Start a recovery to collect incident evidence.');
-  if (incident.analysis?.status === 'complete') return incident;
-  if (analysisWork?.incident !== incident) {
-    const pending = analyzeIncident(incident).then((analysis) => { incident.analysis = analysis; });
-    analysisWork = { incident, pending };
+  if (agentWork?.incident !== incident) {
+    const { agents, verification } = incident.agentRun;
+    const firstIncomplete = agents.findIndex((agent) => agent.status !== 'complete');
+    // Rerun the downstream roles when an earlier handoff changes.
+    const selected = firstIncomplete >= 0 ? agents.slice(firstIncomplete)
+      : verification !== verificationPhase(incident) ? agents.slice(-1) : [];
+    if (!selected.length) return incident;
+    const controller = new AbortController();
+    const pending = performAgentRun(incident, selected, controller.signal);
+    agentWork = { incident, pending, controller };
   }
-  const work = analysisWork;
+  const work = agentWork;
   try {
     await work.pending;
   } finally {
-    if (analysisWork === work) analysisWork = null;
+    if (agentWork === work) agentWork = null;
   }
   if (demo.incident !== incident) throw new RequestError(409, 'incident_changed', 'The demo was reset. Refresh the recovery dashboard.');
   return incident;
@@ -277,10 +394,12 @@ async function handle(req, res) {
       requireRole(req, 'owner');
       return send(res, 200, { incident: reopen() });
     case 'POST /api/incident/analyze':
+    case 'POST /api/incident/agents':
       requireRole(req, 'owner');
       return send(res, 200, { incident: await analyze() });
     case 'POST /api/reset':
       requireRole(req, 'owner');
+      agentWork?.controller.abort();
       demo = freshDemo();
       return send(res, 200, { incident: null });
   }

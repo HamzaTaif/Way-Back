@@ -272,8 +272,23 @@ function countChecks(receipt) {
     receipt.attempts?.['current-editor']?.status === 200].filter(Boolean).length;
 }
 
+const agentRoles = [
+  { id: 'investigate', label: 'Incident Analyst', job: 'Reads the publishing record and identifies the changed revision.' },
+  { id: 'scope', label: 'Recovery Scope', job: 'Checks which account and content are inside the recovery scope.' },
+  { id: 'verify', label: 'Verification Agent', job: 'Reviews the restored content, editor access, and permit record.' },
+];
+const agentStates = { queued: 'Waiting', running: 'Reviewing', complete: 'Reviewed', unavailable: 'Unavailable' };
+const checkStates = { passed: 'Passed', review: 'Review needed', not_applicable: 'Not applicable' };
+const verificationPhases = { blocked: 'Maintenance review', readiness: 'Pre-reopen review', end_to_end: 'Final outcome review' };
+const reviewFindings = new Set(['needs_evidence', 'hold_for_review', 'needs_review']);
+
+function hasEditorAttempts(incident) {
+  const attempts = incident?.receipt.attempts;
+  return Boolean(attempts?.['old-editor'] && attempts?.['current-editor']);
+}
+
 function downloadReceipt(incident) {
-  const { receipt, analysis, evidence } = incident;
+  const { receipt, agentRun, evidence, checks, fingerprints } = incident;
   const attempt = (id) => {
     const result = receipt.attempts?.[id];
     return result ? `HTTP ${result.status} at ${result.at}` : 'Pending';
@@ -291,10 +306,29 @@ function downloadReceipt(incident) {
     `Current editor • ${attempt('current-editor')}`,
     '',
     `Publish event ${evidence.publishEvent?.id || 'Unavailable'}`,
-    ...(analysis?.status === 'complete'
-      ? [`${analysis.provider} explanation`, analysis.summary, `Evidence ${analysis.evidenceIds.join(', ')}`, ...analysis.unknowns]
-      : ['Gemini explanation unavailable in this receipt.']),
   ];
+  if (fingerprints) {
+    lines.push('', 'Headline SHA-256 fingerprints');
+    for (const [label, digest] of Object.entries(fingerprints)) {
+      if (digest) lines.push(`${label} • ${digest}`);
+    }
+  }
+  if (checks?.length) {
+    lines.push('', 'Server checks');
+    for (const check of checks) lines.push(`${check.label} • ${checkStates[check.status]} • ${check.detail}`);
+  }
+  if (agentRun) {
+    lines.push('', 'Recovery agent reviews');
+    if (agentRun.verification) lines.push(verificationPhases[agentRun.verification]);
+    for (const agent of agentRun.agents) {
+      lines.push(`${agent.label} • ${agentStates[agent.status]}`);
+      if (agent.status === 'complete' && agent.provider) lines.push(agent.provider);
+      if (reviewFindings.has(agent.finding)) lines.push('Review flagged');
+      if (agent.summary) lines.push(agent.summary);
+      if (agent.evidenceIds?.length) lines.push(`Evidence ${agent.evidenceIds.join(', ')}`);
+      if (agent.unknowns?.length) lines.push(...agent.unknowns);
+    }
+  }
   const url = URL.createObjectURL(new Blob([`${lines.join('\n')}\n`], { type: 'text/plain;charset=utf-8' }));
   const anchor = element('a');
   anchor.href = url;
@@ -350,20 +384,79 @@ function renderEvidence(incident) {
   addRecord(records, 'Assignment', account ? (account.formerContractor ? 'Ended' : 'Active') : 'Unknown');
   addRecord(records, 'How access was obtained', 'Unknown');
 
-  const analysis = incident.analysis;
-  setText('#analysis-summary', analysis?.summary || 'Request an explanation of the revision and publishing records.');
-  const analysisProvider = main.querySelector('#analysis-provider');
-  analysisProvider.hidden = analysis?.status !== 'complete';
-  if (analysis?.status === 'complete') analysisProvider.textContent = `${analysis.provider} response`;
-  const unknowns = main.querySelector('#analysis-unknowns');
-  unknowns.replaceChildren();
-  for (const unknown of analysis?.unknowns || []) unknowns.append(element('li', unknown));
-  unknowns.hidden = unknowns.childElementCount === 0;
+  const checks = main.querySelector('#deterministic-checks');
+  const fingerprints = main.querySelector('#revision-fingerprints');
+  const digestLabels = { observed: 'Observed headline', approved: 'Approved headline', restored: 'Restored headline' };
+  checks.replaceChildren();
+  fingerprints.replaceChildren();
+  for (const check of incident.checks || []) {
+    const item = element('li');
+    const title = element('strong', check.label);
+    const status = element('span', checkStates[check.status], 'check-state');
+    status.dataset.check = check.status;
+    item.append(title, status, element('p', check.detail));
+    checks.append(item);
+  }
+  for (const [key, label] of Object.entries(digestLabels)) {
+    const digest = incident.fingerprints?.[key];
+    if (!digest) continue;
+    const dd = element('dd');
+    dd.append(element('code', digest));
+    fingerprints.append(element('dt', label), dd);
+  }
+  main.querySelector('#verification-evidence').hidden = !checks.childElementCount && !fingerprints.childElementCount;
+  main.querySelector('#fingerprint-label').hidden = !fingerprints.childElementCount;
+}
 
-  const analysisSources = main.querySelector('#analysis-sources');
-  analysisSources.replaceChildren();
-  if (analysis?.evidenceIds?.length) {
-    analysisSources.append('Evidence ', element('code', analysis.evidenceIds.join(', ')));
+function renderAgentTeam(incident, busy, loading, error) {
+  const run = incident?.agentRun;
+  const state = run?.status || 'idle';
+  const running = loading || state === 'running';
+  const flagged = run?.agents.some((agent) => reviewFindings.has(agent.finding));
+  const statuses = {
+    idle: 'Agents start when you take back the site.',
+    running: 'Agents are reviewing the incident evidence.',
+    complete: flagged ? 'Agent review complete. Inspect the flagged findings.' : verificationPhases[run?.verification] || 'Agent review complete.',
+    partial: 'Some agents could not complete their reviews.',
+    unavailable: 'Gemini is unavailable. Server checks remain available.',
+  };
+  const finalReady = state === 'complete' && hasEditorAttempts(incident) && run.verification !== 'end_to_end';
+  const finished = state === 'complete' && !finalReady;
+  const analyze = main.querySelector('#analyze');
+  analyze.hidden = !incident || (finished && !running);
+  analyze.disabled = busy || running;
+  analyze.textContent = running ? 'Agents reviewing…' : finalReady ? 'Verify final results'
+    : error || state === 'unavailable' || state === 'partial' ? 'Retry recovery agents' : 'Run recovery agents';
+
+  const current = run?.agents.find((agent) => agent.status === 'running');
+  const runningLabel = current ? `${current.label} is reviewing the evidence.` : statuses.running;
+  const statusLabel = finalReady ? 'Both editor outcomes are ready for a final review.' : statuses[state];
+  setText('#agent-team-status', error || (running ? runningLabel : statusLabel));
+
+  const cards = main.querySelector('#agent-list');
+  cards.replaceChildren();
+  for (const role of agentRoles) {
+    const agent = run?.agents.find((record) => record.id === role.id);
+    const item = element('li', undefined, 'agent-card');
+    item.dataset.agent = role.id;
+    item.dataset.agentStatus = agent?.status || 'queued';
+    const stateBar = element('div', undefined, 'agent-state-bar');
+    stateBar.append(element('span', agentStates[agent?.status || 'queued'], 'agent-state'));
+    if (reviewFindings.has(agent?.finding)) stateBar.append(element('span', 'Review flagged', 'agent-flag'));
+    item.append(stateBar, element('h3', role.label));
+    item.append(element('p', agent?.summary || role.job, 'agent-summary'));
+    if (agent?.status === 'complete' && agent.provider) item.append(element('p', agent.provider, 'agent-provider'));
+    if (agent?.evidenceIds?.length) {
+      const sources = element('p', 'Evidence ', 'agent-sources');
+      sources.append(element('code', agent.evidenceIds.join(', ')));
+      item.append(sources);
+    }
+    if (agent?.unknowns?.length) {
+      const unknowns = element('ul', undefined, 'agent-unknowns');
+      for (const unknown of agent.unknowns) unknowns.append(element('li', unknown));
+      item.append(unknowns);
+    }
+    cards.append(item);
   }
 }
 
@@ -391,6 +484,16 @@ function recoveryPage(user, initialSite, initialIncident) {
     </section>
     <p class="notice" id="recovery-result" role="status"></p>
     <div class="map-slot" id="owner-recovery-map"></div>
+    <section class="agent-team" id="recovery-agents" aria-labelledby="agent-heading">
+      <div class="agent-team-head">
+        <div>
+          <h2 id="agent-heading">Recovery agents</h2>
+          <p id="agent-team-status" role="status"></p>
+        </div>
+        <button class="button secondary" id="analyze">Run recovery agents</button>
+      </div>
+      <ol class="agent-list" id="agent-list" aria-label="Agent review steps"></ol>
+    </section>
     <section class="panel placeholder" id="no-incident" aria-labelledby="no-incident-title">
       <h2 id="no-incident-title">No active incident</h2>
       <p class="description">If someone publishes an unexpected headline, choose <strong>Take Back Site</strong> to pause access and start the recovery route.</p>
@@ -420,16 +523,12 @@ function recoveryPage(user, initialSite, initialIncident) {
           <summary>View publishing evidence</summary>
           <dl class="record" id="audit-records"></dl>
         </details>
-        <div class="analysis">
-          <div class="section-heading">
-            <h3>Gemini explanation</h3>
-            <span class="pill good" id="analysis-provider" hidden></span>
-          </div>
-          <p class="small" id="analysis-summary"></p>
-          <ul class="muted small" id="analysis-unknowns"></ul>
-          <p class="muted small" id="analysis-sources"></p>
-          <div><button class="button secondary" id="analyze">Explain incident</button></div>
-        </div>
+        <details class="evidence server-evidence" id="verification-evidence" hidden>
+          <summary>View server checks</summary>
+          <ul id="deterministic-checks" class="server-checks"></ul>
+          <p class="muted small" id="fingerprint-label">Headline SHA-256 fingerprints</p>
+          <dl class="record" id="revision-fingerprints"></dl>
+        </details>
       </section>
       <section class="receipt" id="recovery-receipt" aria-labelledby="receipt-heading">
         <div class="receipt-head">
@@ -463,8 +562,11 @@ function recoveryPage(user, initialSite, initialIncident) {
   let site = initialSite;
   let incident = initialIncident;
   let busy = false;
-  let updatingReceipt = false;
+  let polling = false;
   let actionVersion = 0;
+  let agentVersion = 0;
+  let agentRequest = null;
+  let agentError = null;
   const map = window.WayBackMap?.mount(main.querySelector('#owner-recovery-map'), { variant: 'console' });
   const recover = main.querySelector('#recover');
   const reopen = main.querySelector('#reopen');
@@ -503,8 +605,8 @@ function recoveryPage(user, initialSite, initialIncident) {
     reopen.disabled = busy || !ready;
     reopen.hidden = reopened;
     main.querySelector('#receipt-status').hidden = !complete;
-    analyze.disabled = busy || !incident || incident.analysis?.status === 'complete';
-    analyze.hidden = incident?.analysis?.status === 'complete';
+    const error = agentError && agentError.id === incident?.id ? agentError.message : null;
+    renderAgentTeam(incident, busy, Boolean(agentRequest && agentRequest === incident?.id), error);
     refresh.disabled = busy;
     download.hidden = !reopened;
     download.disabled = busy;
@@ -533,12 +635,17 @@ function recoveryPage(user, initialSite, initialIncident) {
   }
 
   async function sync() {
+    const version = agentVersion;
     const [latestSite, latestIncident] = await Promise.all([api('/api/site'), api('/api/incident')]);
     site = latestSite;
+    if (version !== agentVersion && latestIncident.incident?.id === incident?.id && incident) {
+      latestIncident.incident.agentRun = incident.agentRun;
+      latestIncident.incident.analysis = incident.analysis;
+    }
     incident = latestIncident.incident;
   }
 
-  async function perform(endpoint, started, complete) {
+  async function perform(endpoint, started, complete, after) {
     actionVersion += 1;
     busy = true;
     notice('#recovery-result', started);
@@ -550,6 +657,7 @@ function recoveryPage(user, initialSite, initialIncident) {
       }
       await sync();
       notice('#recovery-result', complete(incident), 'success');
+      after?.();
     } catch (error) {
       notice('#recovery-result', error.message, 'error');
     } finally {
@@ -558,40 +666,62 @@ function recoveryPage(user, initialSite, initialIncident) {
     }
   }
 
+  async function runAgents() {
+    const id = incident?.id;
+    if (!id || agentRequest === id || incident.agentRun?.status === 'running') return;
+    agentRequest = id;
+    agentError = null;
+    update();
+    try {
+      const { incident: latest } = await api('/api/incident/agents', 'POST');
+      if (incident?.id !== id || latest?.id !== id) return;
+      agentVersion += 1;
+      incident.agentRun = latest.agentRun;
+      incident.analysis = latest.analysis;
+    } catch (error) {
+      if (incident?.id === id) agentError = { id, message: error.message };
+    } finally {
+      if (agentRequest === id) agentRequest = null;
+      if (incident?.id === id) update();
+    }
+  }
+
   recover.addEventListener('click', () => perform('/api/recover', 'Starting recovery…', latest => latest?.status === 'ready'
     ? 'Approved homepage restored. Review it before reopening.'
-    : 'Maintenance is active. Review the publishing evidence.'));
+    : 'Maintenance is active. Review the publishing evidence.', runAgents));
   reopen.addEventListener('click', () => perform('/api/reopen', 'Reopening the portal…', () => 'Public site reopened.'));
-  analyze.addEventListener('click', () => perform('/api/incident/analyze', 'Analyzing the incident evidence…', () => 'Incident explanation updated.'));
+  analyze.addEventListener('click', runAgents);
   refresh.addEventListener('click', () => perform(null, 'Checking latest results…', () => 'Receipt is up to date.'));
   download.addEventListener('click', () => downloadReceipt(incident));
   reset.addEventListener('click', () => {
     if (window.confirm('Reset the fictional portal, applications, and incident records?')) {
-      perform('/api/reset', 'Resetting demo…', () => 'Demo reset.');
+      perform('/api/reset', 'Resetting demo…', () => 'Demo reset. Sign in again in the former editor tab before the next rehearsal.');
     }
   });
 
-  async function pollReceipt() {
-    if (busy || updatingReceipt || document.hidden || !incident || incident.status !== 'reopened') return;
-    if (incident.receipt.attempts['old-editor'] && incident.receipt.attempts['current-editor']) return;
+  async function pollIncident() {
+    if (busy || polling || document.hidden || !incident) return;
+    const receivingAgents = agentRequest === incident.id || incident.agentRun?.status === 'running';
+    if (!receivingAgents && (incident.status !== 'reopened' || hasEditorAttempts(incident))) return;
     const version = actionVersion;
-    updatingReceipt = true;
+    const reviewVersion = agentVersion;
+    polling = true;
     try {
       const [latestSite, { incident: latest }] = await Promise.all([api('/api/site'), api('/api/incident')]);
-      if (version !== actionVersion || latest?.id !== incident.id) return;
-      const previousAttempts = JSON.stringify(incident.receipt.attempts);
+      if (version !== actionVersion || reviewVersion !== agentVersion || latest?.id !== incident?.id) return;
+      const changed = JSON.stringify(latest) !== JSON.stringify(incident) || latestSite.revisionId !== site.revisionId;
       site = latestSite;
       incident = latest;
-      if (previousAttempts !== JSON.stringify(incident.receipt.attempts)) update();
+      if (changed) update();
     } catch {
       // The manual refresh control remains available if unobtrusive polling fails.
     } finally {
-      updatingReceipt = false;
+      polling = false;
     }
   }
 
-  window.setInterval(pollReceipt, 3000);
-  document.addEventListener('visibilitychange', pollReceipt);
+  window.setInterval(pollIncident, 1200);
+  document.addEventListener('visibilitychange', pollIncident);
   update();
 }
 
