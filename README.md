@@ -1,47 +1,65 @@
 # Way Back
 
-Way Back helps an owner recover a fictional permit portal after an unauthorized homepage publication. It puts the public URL into maintenance, removes the former contractor’s publishing grant, restores the approved homepage and checks the newest permit confirmation. The owner previews the result and chooses when to reopen.
+Way Back is a fictional permit portal with an editor and an owner’s recovery console. The demo shows that an owner can restore an approved homepage, preserve permit submissions, and revoke a former contractor’s publishing access while a current editor can still publish.
 
-The Recovery Receipt records the same editor session’s actual denial and a current editor’s successful publication after reopening. Gemini on Vertex AI reads a small set of incident records and explains the evidence. The recovery rules run on the server and work when analysis is unavailable.
+The Recovery Receipt shows the checks the server actually performed. Gemini on Vertex AI explains the incident evidence, while the server makes and enforces every recovery decision.
 
-## Start locally
+The Recovery Map is a four-stop route through containment, restoration, reopening, and verification. Select a stop to inspect its own evidence. The public portal shows the walkthrough, and the owner console updates the map from the running incident.
 
-Install Node.js 22.14 or newer, then run this from the repo root. There are no dependencies to install.
+## Update the existing GitHub project
+
+Extract the ZIP. Copy the contents of its `way-back/` folder into the root of your existing `Way-Back` checkout, where `package.json` already lives. Leave your checkout’s `.git` directory and personal `.env` file in place. Start the app below to check the update before committing it.
+
+## Run locally
+
+Open the extracted ZIP folder, or the GitHub checkout containing this release. With Node.js 22.14 or newer, run the following from the folder containing `package.json`. There are no dependencies to install.
 
 ```sh
 npm start
 ```
 
-| Screen | URL | Demo password |
+| Screen or account | Address | Local demo password |
 | --- | --- | --- |
-| Permit portal | `http://localhost:4173/` | Public |
-| Former contractor | `http://localhost:4173/editor` | `former-local-demo` |
-| Current editor | `http://localhost:4173/editor` | `current-local-demo` |
-| Recovery owner | `http://localhost:4173/recovery` | `owner-local-demo` |
+| Public permit portal | http://localhost:4173/ | Public |
+| Former contractor | http://localhost:4173/editor | `former-local-demo` |
+| Current editor | http://localhost:4173/editor | `current-local-demo` |
+| Recovery owner | http://localhost:4173/recovery | `owner-local-demo` |
 
-Use separate browser profiles for the three accounts so each keeps its own session. The local passwords work only in local development. With no Gemini credentials configured, the analysis panel shows the original records and explains that analysis is unavailable.
+Use three separate browser profiles for the three signed-in roles. The passwords in the table are for local development. The hosted service uses three private passwords generated at deployment. If Gemini is unconfigured locally, the console still shows the publishing evidence and the recovery flow still works.
 
-## Show the judges
+## Run the judging demo
 
-1. Submit a fictional permit before the incident. Save its confirmation number.
-2. As the former contractor, publish a harmless headline chosen by the judge. Refresh the public portal to verify it. Leave the editor tab open.
-3. As the owner, press **Take Back Site**. Reload the public address to see maintenance. Open the publishing event, compare revisions and click **Explain incident** to run Gemini.
-4. Preview the restored homepage and choose **Reopen site**. Refresh the public page. Then retry **Publish headline** in the former contractor’s original tab and publish an update as the current editor.
-5. Refresh the Recovery Receipt. Show both outcomes and look up the saved permit confirmation from the public page.
+1. **Submit a permit.** Ask a judge to submit an application with a fictional name and save the confirmation number.
+2. **Publish the unexpected headline.** In the former contractor profile, draft a harmless headline of the judge’s choosing. Show the preview, select **Publish headline**, and reload the public portal. Leave the original editor tab open.
+3. **Recover.** In the owner profile, select **Take Back Site** and show the Recovery Map moving through maintenance and restoration. Reload the public address to show the maintenance page. Select the restoration stop to see the revision IDs, then open the evidence and choose **Explain incident** to run Gemini.
+4. **Reopen and test access.** Select **Reopen site** and reload the public portal to show the restored homepage. Retry publishing in the former contractor’s original editor tab and show the actual HTTP `403` denial. Publish a harmless update from the current editor’s profile and show HTTP `200` on the Recovery Receipt.
+5. **Verify the permit survived.** Show the completed Recovery Map and Recovery Receipt. Look up the judge’s original confirmation number, then download the receipt if the judge wants a copy.
 
-**Reset demo** starts another rehearsal and clears the fictional application and incident records. To demo the missing-evidence case, reset and start recovery before anyone publishes. The portal stays in maintenance pending review, with both publishing grants intact.
+Use **Reset demo** in the owner console between rehearsals. It clears the fictional applications and incident and restores the original publishing grants. To demonstrate an incident with missing evidence, reset and start recovery before anyone publishes. The portal stays in maintenance for review and neither publishing grant changes.
 
-## Deploy with the buildathon credits
+## Deploy to Google Cloud
 
-1. Open the [GDG credit claim page](https://me.developers.google.com/benefits/claim/gdg-live-pakistan-devfest-buildathon-8). Sign in, claim the credits and capture the redemption confirmation. Google applies them to a temporary Cloud Billing account.
-2. Create or select a Google Cloud project linked to that billing account. Open Cloud Shell, clone this repository and switch to the branch containing the build. Run the deployment helper from the repo root. Use your actual project ID.
+Use the buildathon credit billing account linked to project `gdp-event-bokctl`. Open [Cloud Shell](https://shell.cloud.google.com/). Upload the ZIP and extract it into a fresh folder, or clone [Way-Back](https://github.com/HamzaTaif/Way-Back) and check out the branch containing this release. From the folder containing `deploy.sh`, run the following.
 
-   ```sh
-   bash deploy.sh YOUR_CREDITED_PROJECT_ID
-   ```
+```sh
+bash deploy.sh gdp-event-bokctl
+```
 
-   The script enables the required APIs, creates identities for source builds and Vertex AI calls, and deploys a public Cloud Run service in `asia-south1`. It generates three temporary passwords and displays them in Cloud Shell. Keep them private. If your organization restricts public Cloud Run access, use a project where your team can deploy the public demo.
+The script checks billing, enables the required APIs, configures the build and runtime identities, and deploys one public Cloud Run service named `way-back` in `asia-south1`. It prints the three hosted passwords. Share those only with the presenters assigned the corresponding roles.
 
-3. Open the Cloud Run URL and run the judging workflow. Click **Explain incident** and capture the real Gemini result next to its incident ID. In Logs Explorer, filter for `resource.type="cloud_run_revision"` and `jsonPayload.event="gemini_analysis_completed"`. Pair this with the Cloud Billing credit confirmation. If the event asks for proof of credit consumption, also capture the actual credit applied to project usage when it appears in the billing report.
+Open the Cloud Run service URL in a fresh private window and verify that the public permit portal loads. If deployment stops on an IAM error after creating the service accounts, allow a couple of minutes for the grants to propagate before retrying. If project policy rejects the public `allUsers` grant, check which public-access method the project permits. [Cloud Run public access options](https://docs.cloud.google.com/run/docs/authenticating/public)
 
-Cloud Run and Vertex AI use the selected project. This prototype uses one instance and keeps demo state in memory. An instance restart or redeploy resets the site, sessions and fictional applications. The owner console and public portal share a service, with authorization checked by the server. Removing a publishing grant takes effect on the next publish request from the existing editor session.
+### Collect evidence of credit and Gemini usage
+
+- Keep the GDG redemption confirmation or Cloud Billing credit view for the linked billing account. If the event asks for actual credit consumption, capture the credit applied to project usage in the billing report when it appears.
+- Run the workflow on the Cloud Run URL and select **Explain incident**. Capture the Gemini result with the incident ID. In Logs Explorer, use the following filter and confirm the incident ID matches the console. The event is emitted after an explanation returns and its source references pass validation.
+
+```text
+resource.type="cloud_run_revision"
+resource.labels.service_name="way-back"
+jsonPayload.event="gemini_analysis_completed"
+```
+
+## Demo limits
+
+The portal, editor, and owner console share a Cloud Run service. The server enforces access on each publish request, including a request from a tab that was opened before the grant changed. This is a single-instance prototype. The site, fictional permits, publishing evidence, and sessions live in memory and reset on a restart or redeployment. Use fictional data throughout the demo.

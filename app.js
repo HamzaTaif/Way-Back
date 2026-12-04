@@ -1,5 +1,6 @@
 const main = document.querySelector('#main');
 const page = window.location.pathname.replace(/\/$/, '') || '/';
+document.body.dataset.page = page === '/' ? 'portal' : page.slice(1);
 const dayAndTime = new Intl.DateTimeFormat(undefined, {
   dateStyle: 'medium',
   timeStyle: 'medium',
@@ -14,9 +15,10 @@ async function api(path, method = 'GET', input) {
   });
   if (response.status === 204) return null;
 
-  const data = await response.json();
-  if (!response.ok && !(path === '/api/site' && data.mode === 'maintenance')) {
-    const error = new Error(data.message || data.error || 'The request could not be completed.');
+  const isJson = response.headers.get('Content-Type')?.includes('application/json');
+  const data = isJson ? await response.json() : null;
+  if (!response.ok || !data) {
+    const error = new Error(data?.message || data?.error || 'The service did not return a response. Please try again.');
     error.status = response.status;
     throw error;
   }
@@ -24,7 +26,9 @@ async function api(path, method = 'GET', input) {
 }
 
 function setText(selector, value) {
-  main.querySelector(selector).textContent = value ?? '';
+  const node = main.querySelector(selector);
+  const text = value ?? '';
+  if (node.textContent !== text) node.textContent = text;
 }
 
 function notice(selector, message, type = 'info') {
@@ -51,7 +55,9 @@ function onForm(selector, callback, resultSelector) {
   form.addEventListener('submit', async event => {
     event.preventDefault();
     const button = form.querySelector('button');
+    if (button.disabled) return;
     button.disabled = true;
+    form.setAttribute('aria-busy', 'true');
     notice(resultSelector, '');
     try {
       await callback(new FormData(form));
@@ -60,6 +66,7 @@ function onForm(selector, callback, resultSelector) {
       notice(resultSelector, `${code}${error.message}`, 'error');
     } finally {
       button.disabled = false;
+      form.removeAttribute('aria-busy');
     }
   });
 }
@@ -68,9 +75,9 @@ function publicPage(site) {
   if (site.mode === 'maintenance') {
     main.innerHTML = `
       <section class="maintenance" aria-labelledby="maintenance-heading">
-        <span class="pill warn">Maintenance</span>
+        <span class="pill warn">Service paused</span>
         <h1 id="maintenance-heading">Temporarily unavailable while we restore service.</h1>
-        <p class="description">You can check this address again in a moment.</p>
+        <p class="description">Permit applications and lookups will reopen at this same address.</p>
         <div><button class="button secondary" id="check-again">Check again</button></div>
       </section>`;
     main.querySelector('#check-again').addEventListener('click', () => window.location.reload());
@@ -81,7 +88,7 @@ function publicPage(site) {
     <div class="portal-grid">
       <div class="portal-intro">
         <h1 id="public-headline"></h1>
-        <p class="description">Use the online form to start your application. Keep your confirmation number for your records.</p>
+        <p class="description">Apply here and keep your confirmation number. You can use it to look up your application later.</p>
       </div>
       <section class="panel portal-form stack" aria-labelledby="application-heading">
         <h2 id="application-heading">Permit application</h2>
@@ -92,6 +99,13 @@ function publicPage(site) {
           <button class="button" type="submit">Submit application</button>
         </form>
         <p class="notice" id="application-result" role="status"></p>
+        <div class="confirmation-slip" id="confirmation-slip" hidden>
+          <div>
+            <b>Confirmation number</b>
+            <code id="confirmation-code"></code>
+          </div>
+          <button class="button secondary" type="button" id="copy-confirmation">Copy number</button>
+        </div>
         <details class="lookup" id="lookup-details">
           <summary>Look up an application</summary>
           <form class="form" id="lookup-form">
@@ -102,15 +116,34 @@ function publicPage(site) {
           <p class="notice" id="lookup-result" role="status"></p>
         </details>
       </section>
+      <div class="portal-map-slot map-slot" id="public-recovery-map"></div>
     </div>`;
 
   setText('#public-headline', site.headline);
+  window.WayBackMap?.mount(main.querySelector('#public-recovery-map'), { variant: 'intro' });
 
   onForm('#apply-form', async form => {
     const entry = await api('/api/applications', 'POST', { name: form.get('name') });
-    notice('#application-result', `Application received. Your confirmation number is ${entry.confirmation}.`, 'success');
+    notice('#application-result', 'Application received. Keep the confirmation number below.', 'success');
+    setText('#confirmation-code', entry.confirmation);
+    main.querySelector('#confirmation-slip').hidden = false;
     main.querySelector('#confirmation').value = entry.confirmation;
   }, '#application-result');
+
+  main.querySelector('#copy-confirmation').addEventListener('click', async () => {
+    const code = main.querySelector('#confirmation-code');
+    try {
+      await navigator.clipboard.writeText(code.textContent);
+      notice('#application-result', 'Confirmation number copied.', 'success');
+    } catch {
+      const selection = window.getSelection();
+      const range = document.createRange();
+      range.selectNodeContents(code);
+      selection.removeAllRanges();
+      selection.addRange(range);
+      notice('#application-result', 'Confirmation number selected. Copy it to keep it for your records.');
+    }
+  });
 
   onForm('#lookup-form', async form => {
     const confirmation = form.get('confirmation').trim();
@@ -184,20 +217,36 @@ function editorPage(user, site) {
       </div>
       <button class="button secondary" id="sign-out">Sign out</button>
     </div>
-    <section class="panel editor stack" aria-labelledby="editor-heading">
-      <h2 id="editor-heading">Homepage headline</h2>
-      <p class="description">Changes appear on the public portal after you publish. Keep this tab open for the recovery demo.</p>
-      <form class="form" id="publish-form">
-        <label for="headline">New headline</label>
-        <textarea id="headline" name="headline" maxlength="120" required></textarea>
-        <button class="button" type="submit">Publish headline</button>
-      </form>
-      <p class="notice" id="publish-result" role="status"></p>
-      <a href="/" target="_blank" rel="noopener">Open public portal</a>
-    </section>`;
+    <div class="editor-workbench">
+      <section class="panel editor stack" aria-labelledby="editor-heading">
+        <h2 id="editor-heading">Homepage headline</h2>
+        <p class="description">Keep this tab open during the recovery demo. You’ll publish again after the owner reopens the portal.</p>
+        <form class="form" id="publish-form">
+          <label for="headline">New headline</label>
+          <textarea id="headline" name="headline" maxlength="120" required aria-describedby="headline-count"></textarea>
+          <div class="actions editor-actions">
+            <button class="button" type="submit">Publish headline</button>
+            <span class="small muted" id="headline-count"></span>
+          </div>
+        </form>
+        <p class="notice" id="publish-result" role="status"></p>
+      </section>
+      <section class="preview-sheet" aria-label="Public homepage draft">
+        <div class="preview-masthead"><strong>Resident Services</strong><span>Draft preview</span></div>
+        <h2 id="headline-preview"></h2>
+        <a href="/" target="_blank" rel="noopener">Open public portal</a>
+      </section>
+    </div>`;
 
   setText('#editor-identity', `Signed in as ${user.label}.`);
-  main.querySelector('#headline').value = site.headline || '';
+  const headline = main.querySelector('#headline');
+  headline.value = site.headline || '';
+  const previewDraft = () => {
+    setText('#headline-preview', headline.value.trim() || 'Your headline will appear here');
+    setText('#headline-count', `${headline.value.length} / 120 characters`);
+  };
+  headline.addEventListener('input', previewDraft);
+  previewDraft();
   attachSignOut('#publish-result');
   onForm('#publish-form', async form => {
     const result = await api('/api/publish', 'POST', { headline: form.get('headline') });
@@ -217,10 +266,53 @@ function receiptRow(list, label, detail, result, tone) {
   list.append(item);
 }
 
+function countChecks(receipt) {
+  return [receipt.restored, receipt.application?.retained,
+    receipt.attempts?.['old-editor']?.status === 403,
+    receipt.attempts?.['current-editor']?.status === 200].filter(Boolean).length;
+}
+
+function downloadReceipt(incident) {
+  const { receipt, analysis, evidence } = incident;
+  const attempt = (id) => {
+    const result = receipt.attempts?.[id];
+    return result ? `HTTP ${result.status} at ${result.at}` : 'Pending';
+  };
+  const permit = receipt.application;
+  const lines = [
+    'Way Back Recovery Receipt',
+    `Incident ${incident.id}`,
+    `Maintenance started ${incident.maintenanceAt}`,
+    `Reopened ${incident.reopenedAt}`,
+    '',
+    `Approved homepage ${incident.approved.id} • ${receipt.restored ? 'Restored' : 'Pending'}`,
+    `Permit application ${permit ? `${permit.confirmation} • ${permit.retained ? 'Retained' : 'Missing'}` : 'No application recorded'}`,
+    `Former contractor • ${attempt('old-editor')}`,
+    `Current editor • ${attempt('current-editor')}`,
+    '',
+    `Publish event ${evidence.publishEvent?.id || 'Unavailable'}`,
+    ...(analysis?.status === 'complete'
+      ? [`${analysis.provider} explanation`, analysis.summary, `Evidence ${analysis.evidenceIds.join(', ')}`, ...analysis.unknowns]
+      : ['Gemini explanation unavailable in this receipt.']),
+  ];
+  const url = URL.createObjectURL(new Blob([`${lines.join('\n')}\n`], { type: 'text/plain;charset=utf-8' }));
+  const anchor = element('a');
+  anchor.href = url;
+  anchor.download = `way-back-${incident.id.toLowerCase()}-receipt.txt`;
+  document.body.append(anchor);
+  anchor.click();
+  anchor.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 function renderReceipt(incident) {
   const list = main.querySelector('#receipt-results');
   list.replaceChildren();
   const receipt = incident.receipt || {};
+  const verified = countChecks(receipt);
+  const progress = main.querySelector('#receipt-progress');
+  progress.value = verified;
+  setText('#receipt-count', `${verified} of 4 checks verified`);
   receiptRow(list, 'Approved homepage', `Revision ${incident.approved.id}`,
     receipt.restored ? 'Restored' : 'Pending', receipt.restored ? 'good' : 'warn');
 
@@ -234,8 +326,9 @@ function renderReceipt(incident) {
     ['current-editor', 'Current editor', 200],
   ]) {
     const attempt = receipt.attempts?.[id];
+    const outcome = attempt?.status === 403 ? 'Publishing denied' : 'Published';
     receiptRow(list, label,
-      attempt ? dateLabel(attempt.at) : 'Publish from the editor tab after reopening',
+      attempt ? `${outcome} at ${dateLabel(attempt.at)}` : 'Publish from the editor tab after reopening',
       attempt ? `HTTP ${attempt.status}` : 'Pending',
       attempt ? (Number(attempt.status) === expected ? 'good' : 'bad') : '');
   }
@@ -285,19 +378,25 @@ function recoveryPage(user, initialSite, initialIncident) {
     </div>
     <section class="control-band" aria-labelledby="site-heading">
       <div class="small-stack">
-        <h2 id="site-heading">Resident Services</h2>
+        <div class="section-heading">
+          <h2 id="site-heading">Resident Services</h2>
+          <span class="site-mode" id="site-mode"></span>
+        </div>
         <p class="muted" id="site-summary"></p>
       </div>
-      <button class="button light" id="recover">Take Back Site</button>
+      <div class="site-action">
+        <a href="/" target="_blank" rel="noopener">Open public portal</a>
+        <button class="button light" id="recover">Take Back Site</button>
+      </div>
     </section>
     <p class="notice" id="recovery-result" role="status"></p>
-    <p class="empty-rule muted" id="recovery-rule"></p>
+    <div class="map-slot" id="owner-recovery-map"></div>
     <section class="panel placeholder" id="no-incident" aria-labelledby="no-incident-title">
       <h2 id="no-incident-title">No active incident</h2>
-      <p class="description">Start recovery to serve the maintenance page, preserve the publishing evidence, and check whether the approved homepage can be restored.</p>
+      <p class="description">If someone publishes an unexpected headline, choose <strong>Take Back Site</strong> to pause access and start the recovery route.</p>
     </section>
     <div class="dashboard-grid" id="incident" hidden>
-      <section class="panel stack" aria-labelledby="incident-heading">
+      <section class="panel stack incident-story" aria-labelledby="incident-heading">
         <div class="section-heading">
           <h2 id="incident-heading">Incident review</h2>
           <span class="pill" id="incident-status"></span>
@@ -316,7 +415,6 @@ function recoveryPage(user, initialSite, initialIncident) {
         <p class="muted small" id="reopen-context"></p>
         <div class="actions">
           <button class="button" id="reopen">Reopen site</button>
-          <a href="/" target="_blank" rel="noopener">Open public portal</a>
         </div>
         <details class="evidence" id="publish-evidence">
           <summary>View publishing evidence</summary>
@@ -335,12 +433,22 @@ function recoveryPage(user, initialSite, initialIncident) {
       </section>
       <section class="receipt" id="recovery-receipt" aria-labelledby="receipt-heading">
         <div class="receipt-head">
-          <h2 id="receipt-heading">Recovery Receipt</h2>
+          <div class="section-heading">
+            <h2 id="receipt-heading">Recovery Receipt</h2>
+            <span class="receipt-status" id="receipt-status" hidden>Verified</span>
+          </div>
           <p class="muted small" id="receipt-timestamp"></p>
+          <div class="receipt-progress">
+            <label for="receipt-progress" id="receipt-count" aria-live="polite"></label>
+            <progress id="receipt-progress" value="0" max="4"></progress>
+          </div>
         </div>
         <ul class="receipt-list" id="receipt-results"></ul>
         <div class="receipt-foot">
-          <button class="button secondary" id="refresh-receipt">Refresh receipt</button>
+          <div class="receipt-actions">
+            <button class="button secondary" id="refresh-receipt">Refresh receipt</button>
+            <button class="button secondary" id="download-receipt" hidden>Download receipt</button>
+          </div>
           <a href="/" id="receipt-lookup" target="_blank" rel="noopener" hidden>Look up permit</a>
         </div>
       </section>
@@ -355,27 +463,54 @@ function recoveryPage(user, initialSite, initialIncident) {
   let site = initialSite;
   let incident = initialIncident;
   let busy = false;
+  let updatingReceipt = false;
+  let actionVersion = 0;
+  const map = window.WayBackMap?.mount(main.querySelector('#owner-recovery-map'), { variant: 'console' });
   const recover = main.querySelector('#recover');
   const reopen = main.querySelector('#reopen');
   const analyze = main.querySelector('#analyze');
   const refresh = main.querySelector('#refresh-receipt');
+  const download = main.querySelector('#download-receipt');
   const reset = main.querySelector('#reset');
 
   function update() {
+    const mode = main.querySelector('#site-mode');
+    mode.textContent = site.mode === 'maintenance' ? 'Maintenance' : 'Live';
+    mode.dataset.mode = site.mode;
     setText('#site-summary', site.mode === 'maintenance'
-      ? 'Maintenance page is live at the public address.'
-      : `Public site is live. Current revision ${site.revisionId}.`);
+      ? 'Visitors see the maintenance page at the same address.'
+      : `Public homepage revision ${site.revisionId}`);
+    const ready = incident?.status === 'ready';
+    const reopened = incident?.status === 'reopened';
+    const verified = incident ? countChecks(incident.receipt) : 0;
+    const complete = reopened && verified === 4;
+    const currentStage = !incident ? 0 : reopened ? (complete ? 4 : 3) : ready ? 2 : 1;
+    map?.update({
+      mode: site.mode,
+      step: currentStage,
+      revisionId: site.revisionId,
+      incidentId: incident?.id || null,
+      observedRevision: incident?.before.id || null,
+      restoredRevision: incident?.receipt.restored ? incident.approved.id : null,
+      verified,
+      analysisStatus: incident?.analysis?.status || null,
+    });
     main.querySelector('#no-incident').hidden = Boolean(incident);
-    main.querySelector('#incident').hidden = !incident;
+    const detail = main.querySelector('#incident');
+    detail.hidden = !incident;
+    detail.dataset.phase = incident?.status || 'idle';
     recover.disabled = busy || Boolean(incident) || site.mode === 'maintenance';
-    reopen.disabled = busy || incident?.status !== 'ready';
-    analyze.disabled = busy || !incident;
+    reopen.disabled = busy || !ready;
+    reopen.hidden = reopened;
+    main.querySelector('#receipt-status').hidden = !complete;
+    analyze.disabled = busy || !incident || incident.analysis?.status === 'complete';
+    analyze.hidden = incident?.analysis?.status === 'complete';
     refresh.disabled = busy;
+    download.hidden = !reopened;
+    download.disabled = busy;
     reset.disabled = busy;
     if (!incident) return;
 
-    const ready = incident.status === 'ready';
-    const reopened = incident.status === 'reopened';
     const status = main.querySelector('#incident-status');
     status.textContent = reopened ? 'Reopened' : ready ? 'Ready to reopen' : 'Review required';
     status.className = `pill ${reopened ? 'good' : 'warn'}`;
@@ -384,11 +519,14 @@ function recoveryPage(user, initialSite, initialIncident) {
     setText('#prior-headline', incident.before.headline);
     setText('#approved-label', `Approved revision ${incident.approved.id}`);
     setText('#approved-headline', incident.approved.headline);
-    setText('#reopen-context', reopened
-      ? 'The portal is live. Test publishing from both original editor tabs, then refresh the receipt.'
-      : ready
-        ? 'Review the approved headline above, then reopen the public portal.'
-        : 'The portal remains in maintenance while you review the publishing evidence.');
+    const contexts = {
+      ready: 'Review the approved headline above, then reopen the public portal.',
+      review: 'The portal remains in maintenance while you review the publishing evidence.',
+      reopened: 'Publish from each original editor tab to check access. Results appear in the receipt.',
+    };
+    setText('#reopen-context', complete
+      ? 'All four checks passed. Download the receipt or look up the retained permit.'
+      : contexts[incident.status]);
     setText('#receipt-timestamp', `Maintenance started ${dateLabel(incident.maintenanceAt)}.`);
     renderEvidence(incident);
     renderReceipt(incident);
@@ -401,6 +539,7 @@ function recoveryPage(user, initialSite, initialIncident) {
   }
 
   async function perform(endpoint, started, complete) {
+    actionVersion += 1;
     busy = true;
     notice('#recovery-result', started);
     update();
@@ -425,12 +564,34 @@ function recoveryPage(user, initialSite, initialIncident) {
   reopen.addEventListener('click', () => perform('/api/reopen', 'Reopening the portal…', () => 'Public site reopened.'));
   analyze.addEventListener('click', () => perform('/api/incident/analyze', 'Analyzing the incident evidence…', () => 'Incident explanation updated.'));
   refresh.addEventListener('click', () => perform(null, 'Checking latest results…', () => 'Receipt is up to date.'));
+  download.addEventListener('click', () => downloadReceipt(incident));
   reset.addEventListener('click', () => {
     if (window.confirm('Reset the fictional portal, applications, and incident records?')) {
       perform('/api/reset', 'Resetting demo…', () => 'Demo reset.');
     }
   });
 
+  async function pollReceipt() {
+    if (busy || updatingReceipt || document.hidden || !incident || incident.status !== 'reopened') return;
+    if (incident.receipt.attempts['old-editor'] && incident.receipt.attempts['current-editor']) return;
+    const version = actionVersion;
+    updatingReceipt = true;
+    try {
+      const [latestSite, { incident: latest }] = await Promise.all([api('/api/site'), api('/api/incident')]);
+      if (version !== actionVersion || latest?.id !== incident.id) return;
+      const previousAttempts = JSON.stringify(incident.receipt.attempts);
+      site = latestSite;
+      incident = latest;
+      if (previousAttempts !== JSON.stringify(incident.receipt.attempts)) update();
+    } catch {
+      // The manual refresh control remains available if unobtrusive polling fails.
+    } finally {
+      updatingReceipt = false;
+    }
+  }
+
+  window.setInterval(pollReceipt, 3000);
+  document.addEventListener('visibilitychange', pollReceipt);
   update();
 }
 
@@ -447,8 +608,8 @@ async function start() {
     const owner = page === '/recovery';
     const role = owner ? 'owner' : 'editor';
     const title = owner ? 'Recovery console' : 'Homepage editor';
-    document.title = `${title} | Take Back Site`;
-    document.querySelector('#brand-name').textContent = 'Take Back Site';
+    document.title = `${title} | Way Back`;
+    document.querySelector('#brand-name').textContent = 'Way Back';
     const { user } = await api('/api/session');
     if (user?.role !== role) {
       loginPage(role, user);
